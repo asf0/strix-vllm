@@ -6,6 +6,7 @@ Covers the fix for https://github.com/vllm-project/vllm/issues/34845.
 """
 
 from dataclasses import dataclass
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -25,6 +26,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
+    GDNRecoverSSMAttentionMetadata,
     build_flashinfer_kda_checkpoint_plan,
     plan_flashinfer_checkpoints,
 )
@@ -156,12 +158,14 @@ def _create_gdn_builder(
     num_speculative_tokens: int = 0,
     full_cuda_graph: bool = False,
     adaptive_verification: bool = False,
+    use_recoverssm: bool = False,
 ) -> GDNAttentionMetadataBuilder:
     """Create a GDNAttentionMetadataBuilder with minimal config."""
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=BLOCK_SIZE,
     )
+    vllm_config.cache_config.use_gdn_recoverssm = use_recoverssm
     vllm_config.compilation_config.cudagraph_mode = (
         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
     )
@@ -843,3 +847,64 @@ def test_flashinfer_kda_prefill_warmup_keys():
         Key(-5.0, torch.bfloat16, False, False),
         Key(-5.0, torch.bfloat16, False, True),
     ]
+
+
+def test_recoverssm_spec_rows_use_checkpoint_slot_and_commit_metadata():
+    """RecoverSSM reads one state slot, leaves the conv window unshifted, and
+    hands the commit the batch rows of its speculative requests."""
+    builder = _create_gdn_builder(
+        num_speculative_tokens=2, full_cuda_graph=True, use_recoverssm=True
+    )
+    builder._recoverssm_context = Mock()
+    batch = BatchSpec(seq_lens=[100, 65, 20], query_lens=[50, 3, 2])
+    meta = _build(builder, batch, num_decode_draft_tokens=[-1, 2, 1])
+
+    assert isinstance(meta, GDNRecoverSSMAttentionMetadata)
+    assert meta.num_spec_decodes == 2
+    assert meta.spec_state_indices_tensor is not None
+    assert meta.spec_state_indices_tensor.shape == (2, 1)
+    assert meta.num_accepted_tokens is not None
+    assert meta.num_accepted_tokens.tolist() == [1, 1]
+    commit = meta.recoverssm_commit
+    assert commit is not None
+    assert commit.request_indices is not None
+    assert commit.request_indices.tolist() == [1, 2]
+    # With prefix caching the commit also carries the block table, and returns
+    # what the postprocess step needs to save the accepted states.
+    caching = builder.vllm_config.cache_config.enable_prefix_caching
+    if caching:
+        assert commit.block_table is not None
+        assert commit.block_size == BLOCK_SIZE
+    else:
+        assert commit.block_table is None
+
+    num_sampled = torch.tensor([0, 2, 1], dtype=torch.int32)
+    post = meta.commit_recoverssm_state(num_sampled)
+    if caching:
+        assert post is not None
+        assert post.num_spec_decodes == 2
+        assert post.request_indices is commit.request_indices
+        assert post.block_table is commit.block_table
+    else:
+        assert post is None
+    (accepted, state_indices, query_start_loc), kwargs = (
+        builder._recoverssm_context.commit.call_args
+    )
+    assert accepted is num_sampled
+    torch.testing.assert_close(state_indices, meta.spec_state_indices_tensor[:, 0])
+    assert query_start_loc.tolist() == [0, 3, 5]
+    assert kwargs["request_indices"] is commit.request_indices
+    assert kwargs["block_table"] is commit.block_table
+
+
+def test_recoverssm_routes_rows_wider_than_window_to_prefill():
+    """Capture dummies can exceed 1 + k tokens per row; they must not reach the
+    fixed-width verify kernel."""
+    builder = _create_gdn_builder(num_speculative_tokens=2, use_recoverssm=True)
+    batch = BatchSpec(seq_lens=[40], query_lens=[8])
+    meta = _build(builder, batch, num_decode_draft_tokens=[7])
+
+    assert meta.num_spec_decodes == 0
+    assert meta.num_prefills == 1
+    assert isinstance(meta, GDNRecoverSSMAttentionMetadata)
+    assert meta.recoverssm_commit is None
