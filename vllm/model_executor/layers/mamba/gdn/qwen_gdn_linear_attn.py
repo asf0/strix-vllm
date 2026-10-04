@@ -63,6 +63,7 @@ from vllm.model_executor.layers.mamba.ops.gdn_prefill_conv import (
     gdn_prefill_conv,
     gdn_prefill_conv_supported,
 )
+from vllm.model_executor.layers.mamba.ops.gdn_recoverssm import gdn_recoverssm_verify
 from vllm.model_executor.layers.mamba.ops.gdn_replayssm import (
     gdn_replayssm_materialize,
     gdn_replayssm_verify,
@@ -923,10 +924,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return QwenGDNAttentionBackend
 
-    def get_state_shape(
-        self,
-    ) -> tuple[tuple[int, ...], ...]:
-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
+    def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
+        shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
             self.tp_size,
             self.num_k_heads,
             self.num_v_heads,
@@ -936,16 +935,32 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.num_spec,
             self.cache_config.replayssm_buffer_len
             if self.cache_config.use_replayssm
+            and not self.cache_config.use_gdn_recoverssm
             else None,
         )
+        if self.cache_config.use_gdn_recoverssm:
+            return MambaStateShapeCalculator.append_gdn_recoverssm_records(
+                shapes,
+                self.tp_size,
+                self.num_k_heads,
+                self.num_v_heads,
+                self.head_k_dim,
+                self.head_v_dim,
+                spec_query_len=1 + self.num_spec,
+            )
+        return shapes
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
-        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+        dtypes = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
             self.model_config.dtype,
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
-            self.cache_config.use_replayssm,
+            self.cache_config.use_replayssm
+            and not self.cache_config.use_gdn_recoverssm,
         )
+        if self.cache_config.use_gdn_recoverssm:
+            return MambaStateDtypeCalculator.append_gdn_recoverssm_records(dtypes)
+        return dtypes
 
     def __init__(
         self,
@@ -968,6 +983,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         if self.beta_scale != 1.0 and current_platform.is_cpu():
             raise NotImplementedError("Scaled GDN beta requires the Triton kernels.")
+        self.use_recoverssm = self.cache_config.use_gdn_recoverssm
+        self.use_replayssm = self.cache_config.use_replayssm and not self.use_recoverssm
+        if self.use_recoverssm and self.beta_scale != 1.0:
+            raise ValueError(
+                "GDN RecoverSSM does not support scaled beta (linear_allow_neg_eigval)"
+            )
         if norm_eps is not None:
             self.layer_norm_epsilon = norm_eps
 
@@ -1184,10 +1205,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # (ring_start, num_committed), and the non-spec decode branch decodes
         # through fused_recurrent_gated_delta_rule_replayssm. With speculative
         # decoding the verify window instead replays through
-        # gdn_replayssm_verify, and the runner commits the ring trackers.
-        self.use_replayssm = self.cache_config.use_replayssm
+        # gdn_replayssm_verify, and the runner commits the ring trackers
+        # (unless Qwen3.5 RecoverSSM is active on ROCm).
         self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
-        if envs.VLLM_BATCH_INVARIANT and (self.num_spec > 0 or self.use_replayssm):
+        if envs.VLLM_BATCH_INVARIANT and (
+            self.num_spec > 0 or self.use_replayssm or self.use_recoverssm
+        ):
             raise ValueError(
                 "VLLM_BATCH_INVARIANT=1 does not support speculative decoding or "
                 "ReplaySSM with GDN_ATTN layers."
@@ -1267,7 +1290,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def _aiter_fused_gdn_decode_unsupported_reason(
         self, vllm_config: VllmConfig
     ) -> str | None:
-        if self.cache_config.use_replayssm:
+        if self.use_replayssm:
             return "ReplaySSM decodes through its own kernel"
         conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()[:2]
         if (
@@ -2479,11 +2502,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ],
                 num_accepted_tokens=num_accepted_tokens,
                 query_start_loc=spec_query_start_loc,
-                # ReplaySSM keeps one state slot per request instead of one per
-                # verified token.
-                max_query_len=self.num_spec + 1
-                if self.use_replayssm
-                else spec_state_indices_tensor.size(-1),
+                # ReplaySSM/RecoverSSM keeps one state slot per request instead
+                # of one per verified token.
+                max_query_len=(
+                    self.num_spec + 1
+                    if self.use_replayssm or self.use_recoverssm
+                    else spec_state_indices_tensor.size(-1)
+                ),
                 validate_data=False,
             )
 
@@ -2732,7 +2757,27 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 2.1: Process the multi-query part
         spec_in_place = False
-        if spec_sequence_masks is not None and self.use_replayssm:
+        if spec_sequence_masks is not None and self.use_recoverssm:
+            assert spec_query_start_loc is not None
+            assert spec_state_indices_tensor is not None
+            num_spec_decodes = attn_metadata.num_spec_decodes
+            core_attn_out_spec = gdn_recoverssm_verify(
+                q=query_spec,
+                k=key_spec,
+                v=value_spec,
+                a=a_spec,
+                b=b_spec,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                checkpoint_state=ssm_state,
+                correction_cache=self_kv_cache[2],
+                key_cache=self_kv_cache[3],
+                decay_cache=self_kv_cache[4],
+                query_start_loc=spec_query_start_loc[: num_spec_decodes + 1],
+                state_indices=spec_state_indices_tensor[:num_spec_decodes, 0],
+                spec_query_len=self.num_spec + 1,
+            )
+        elif spec_sequence_masks is not None and self.use_replayssm:
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             assert mixed_qkv_spec is not None
@@ -3568,7 +3613,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> bool:
         state_indices = attn_metadata.spec_state_indices_tensor
         return (
-            self.beta_scale == 1.0
+            not self.use_recoverssm
+            and self.beta_scale == 1.0
             and attn_metadata.spec_sequence_masks is not None
             and attn_metadata.num_decodes == 0
             and attn_metadata.num_spec_decodes > 0
