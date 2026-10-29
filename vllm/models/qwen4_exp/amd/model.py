@@ -3,6 +3,7 @@
 """Inference-only Qwen4Exp model."""
 
 from collections.abc import Iterable
+from functools import cached_property
 from itertools import islice
 
 import torch
@@ -87,6 +88,7 @@ from ..common.hyperconnection import (
     is_hc_sequence_parallel_enabled,
     resolve_aux_hidden_state_source,
 )
+from ..common.ngram_embedding import Qwen4ExpPLEDiskEmbedding, is_ple_table_weight
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .ple_layer import Qwen4ExpPLELayer
@@ -725,6 +727,18 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         return loaded
 
 
+class Qwen4ExpDiskPLEWeights:
+    """Skip checkpoint files holding only disk-offloaded PLE table rows."""
+
+    @cached_property
+    def _ple_table_on_disk(self) -> bool:
+        assert isinstance(self, nn.Module)
+        return any(isinstance(m, Qwen4ExpPLEDiskEmbedding) for m in self.modules())
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._ple_table_on_disk and is_ple_table_weight(name)
+
+
 class Qwen4ExpForCausalLM(
     nn.Module,
     HasInnerState,
@@ -734,6 +748,7 @@ class Qwen4ExpForCausalLM(
     SupportsPP,
     SupportsEagle3,
     Qwen4ExpMixtureOfExperts,
+    Qwen4ExpDiskPLEWeights,
     IsHybrid,
     SupportsReplaySSM,
 ):
@@ -988,6 +1003,7 @@ class Qwen4ExpForConditionalGeneration(
     HasInnerState,
     SupportsHCSP,
     Qwen4ExpMixtureOfExperts,
+    Qwen4ExpDiskPLEWeights,
     SupportsReplaySSM,
 ):
     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
