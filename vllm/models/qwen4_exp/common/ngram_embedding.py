@@ -127,6 +127,15 @@ class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding, ABC):
         """Allocate storage for the complete embedding weight."""
         raise NotImplementedError
 
+    def allocate_embedding_scale(
+        self,
+        num_embeddings: int,
+        width: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Allocate per-row scales, stored like the table itself by default."""
+        return self.allocate_embedding_weight(num_embeddings, width, dtype)
+
     def dequantize(
         self,
         embeddings: torch.Tensor,
@@ -223,9 +232,11 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
             return Qwen4ExpPLENvFp4EmbeddingMethod()
         if embedding_dtype == "float8_e4m3fn":
             return Qwen4ExpPLEFp8EmbeddingMethod()
+        if embedding_dtype == "int8":
+            return Qwen4ExpPLEInt8EmbeddingMethod()
         if embedding_dtype is not None:
             raise ValueError(
-                "ple_embedding_dtype must be 'nvfp4' or 'float8_e4m3fn', "
+                "ple_embedding_dtype must be 'nvfp4', 'float8_e4m3fn' or 'int8', "
                 f"got {embedding_dtype!r}"
             )
         if quant_config is None:
@@ -332,6 +343,16 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
         if isinstance(layer, Qwen4ExpPLEEmbedding):
             layer.bind_file_shards()
 
+    def decode_disk_rows(
+        self,
+        layer: nn.Module,
+        ngram_ids: torch.Tensor,
+        rows: torch.Tensor,
+    ) -> torch.Tensor:
+        """Turn rows gathered from a disk-offloaded table into lookup rows."""
+        del layer, ngram_ids
+        return rows
+
     @abstractmethod
     def dequantize(
         self,
@@ -434,6 +455,187 @@ class Qwen4ExpPLEFp8EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         if weight_scale.device != embeddings.device:
             raise RuntimeError("FP8 PLE embedding scale must be on the output device")
         return embeddings.to(output_dtype) * weight_scale.to(output_dtype)
+
+
+class Qwen4ExpPLEInt8EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
+    """Symmetric int8 PLE rows with one fp16 scale per row.
+
+    The checkpoint stores `shard_K.weight` (int8 [rows, dim]) and
+    `shard_K.weight_scale` (fp16 [rows, 1]); a row is `weight * scale`. Every
+    backend gathers the int8 rows and their scales and returns rows already
+    decoded to the activation dtype, so `dequantize` is a dtype cast.
+    """
+
+    _uva_weight_scale: torch.Tensor
+
+    def create_weights(
+        self,
+        layer: Qwen4ExpPLEEmbedding,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        weight_loader = extra_weight_attrs.get("weight_loader")
+        num_rows = sum(output_partition_sizes)
+        data = layer.allocate_embedding_weight(
+            num_rows, input_size_per_partition, torch.int8
+        )
+        weight = ModelWeightParameter(
+            data=data,
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        layer.register_embedding_weight("weight", weight, data)
+        scale_data = layer.allocate_embedding_scale(num_rows, 1, torch.float16)
+        weight_scale = ModelWeightParameter(
+            data=scale_data,
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        layer.register_embedding_weight("weight_scale", weight_scale, scale_data)
+        if layer.weight_scale.is_pinned():
+            self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(
+                layer.weight_scale
+            )
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        # The fused vocab-parallel gather assumes an unquantized table.
+        layer.use_fused_embedding = False
+        if (
+            isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding)
+            and is_weights_pre_processed()
+        ):
+            if layer.weight_scale.numel() and not layer.weight_scale.is_pinned():
+                raise ValueError(
+                    "A cached host PLE weight scale must be pinned for UVA lookup."
+                )
+            self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(
+                layer.weight_scale
+            )
+        super().process_weights_after_loading(layer)
+
+    def lookup_dtype(self, layer: nn.Module) -> torch.dtype:
+        return layer.params_dtype
+
+    @staticmethod
+    def _decode(
+        layer: nn.Module, rows: torch.Tensor, scales: torch.Tensor
+    ) -> torch.Tensor:
+        return (rows.to(torch.float32) * scales.to(torch.float32)).to(
+            layer.params_dtype
+        )
+
+    def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        ids = input_.reshape(-1)
+        rows = layer.weight.index_select(0, ids)
+        scales = layer.weight_scale.index_select(0, ids)
+        return self._decode(layer, rows, scales).view(*input_.shape, -1)
+
+    def decode_disk_rows(
+        self,
+        layer: nn.Module,
+        ngram_ids: torch.Tensor,
+        rows: torch.Tensor,
+    ) -> torch.Tensor:
+        # Disk tables keep their (small) scales in device memory.
+        scales = layer.weight_scale.index_select(0, ngram_ids.reshape(-1).long())
+        return self._decode(layer, rows, scales.view(*ngram_ids.shape, 1))
+
+    def lookup_from_pinned(
+        self,
+        layer: "Qwen4ExpPLEPinnedHostEmbedding",
+        ids: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        if ids.numel():
+            _lookup_int8_ple_embedding_kernel[(ids.numel(),)](
+                layer._uva_weight,
+                self._uva_weight_scale,
+                ids,
+                output,
+                layer.embedding_dim,
+                layer.shard_indices.org_vocab_start_index,
+                layer.shard_indices.org_vocab_end_index,
+                BLOCK_D=triton.next_power_of_2(layer.embedding_dim),
+            )
+
+    def dequantize(
+        self,
+        layer: nn.Module,
+        embeddings: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        del layer
+        # The lookup already decoded the rows to the activation dtype.
+        return embeddings.to(output_dtype)
+
+
+@triton.jit
+def _lookup_int8_ple_embedding_kernel(
+    weight_ptr,
+    scale_ptr,
+    ids_ptr,
+    output_ptr,
+    embedding_dim,
+    vocab_start,
+    vocab_end,
+    BLOCK_D: tl.constexpr,
+):
+    """Decode owned int8 PLE rows; write zeros for rows another rank owns."""
+    row = tl.program_id(0).to(tl.int64)
+    idx = tl.load(ids_ptr + row).to(tl.int64)
+    owned = (idx >= vocab_start) & (idx < vocab_end)
+    local_idx = tl.where(owned, idx - vocab_start, 0)
+    offsets = tl.arange(0, BLOCK_D)
+    in_row = offsets < embedding_dim
+    values = tl.load(
+        weight_ptr + local_idx * embedding_dim + offsets,
+        mask=owned & in_row,
+        other=0,
+    ).to(tl.float32)
+    scale = tl.load(scale_ptr + local_idx, mask=owned, other=0).to(tl.float32)
+    tl.store(
+        output_ptr + row * embedding_dim + offsets,
+        values * scale,
+        mask=in_row,
+    )
+
+
+# Rows quantized per pass when a high-precision table is stored as int8 at load
+# (fp32 staging of 2**20 rows x 128 is 512 MiB).
+_INT8_QUANT_CHUNK_ROWS = 1 << 20
+
+
+def quantize_ple_rows_int8(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric int8 rows with one fp16 scale per row, as the int8 method reads.
+
+    The scale is the row's absmax / 127 rounded up to the next fp16, so no value
+    clips; an all-zero row gets scale 0 and zero codes. Returns int8
+    [rows, dim] and fp16 [rows, 1] on the input's device. A checkpoint whose
+    table was stored int8 offline with this rule holds the same bytes.
+    """
+    q = torch.empty(rows.shape, dtype=torch.int8, device=rows.device)
+    s = torch.empty((rows.shape[0], 1), dtype=torch.float16, device=rows.device)
+    for r0 in range(0, rows.shape[0], _INT8_QUANT_CHUNK_ROWS):
+        r1 = min(rows.shape[0], r0 + _INT8_QUANT_CHUNK_ROWS)
+        w = rows[r0:r1].float()
+        if not torch.isfinite(w).all():
+            raise ValueError("PLE table rows must be finite to store them as int8")
+        exact = w.abs().amax(dim=1, keepdim=True).div_(127.0)
+        half = exact.to(torch.float16)
+        bits = half.view(torch.int16)
+        half = torch.where(half.float() < exact, bits + 1, bits).view(torch.float16)
+        scale = half.float()
+        scale = torch.where(scale == 0, torch.ones_like(scale), scale)
+        q[r0:r1] = w.div_(scale).round_().clamp_(-127, 127).to(torch.int8)
+        s[r0:r1] = half
+    return q, s
 
 
 # NVFP4 packs two E2M1 values per byte and shares one E4M3 scale per block.
@@ -678,6 +880,7 @@ _SAFETENSORS_DTYPES = {
     "F16": torch.float16,
     "F32": torch.float32,
     "F8_E4M3": torch.float8_e4m3fn,
+    "I8": torch.int8,
 }
 _PLE_TABLE_SHARD_RE = re.compile(
     r"(?:^|\.)layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding"
@@ -763,8 +966,13 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
         model_config = get_current_vllm_config().model_config
         self._checkpoint = (model_config.model, model_config.revision)
         self._max_rows = max_total_tokens * num_ngram_heads
-        self._table_map: mmap.mmap | None = None
-        self._rows: torch.Tensor | None = None
+        self._table_maps: list[mmap.mmap] = []
+        # Row views of the table: one per run of shards stored back to back
+        # in one file (a single view when the table is one contiguous run).
+        self._segments: list[torch.Tensor] | None = None
+        # Per shard: the segment holding it (None with a single segment) and
+        # its first row within that segment.
+        self._shard_segments: torch.Tensor | None = None
         self._row_starts: torch.Tensor | None = None
         self._shard_rows = 0
         self._ids_host: torch.Tensor | None = None
@@ -778,6 +986,7 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
         self._prefetch_slot = 0
         self._coordinator: ThreadPoolExecutor | None = None
         self._pending: tuple | None = None
+        self._warm_buffer: torch.Tensor | None = None
 
     def allocate_embedding_weight(
         self,
@@ -787,6 +996,15 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
     ) -> torch.Tensor:
         """Keep an empty weight that records the table dtype; rows stay on disk."""
         return torch.empty(0, embedding_dim, dtype=dtype, device="cpu")
+
+    def allocate_embedding_scale(
+        self,
+        num_embeddings: int,
+        width: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Per-row scales are small: keep them whole on the active device."""
+        return torch.empty(num_embeddings, width, dtype=dtype)
 
     def _find_table_shards(self, checkpoint_dir: str) -> dict[int, tuple]:
         index_path = os.path.join(checkpoint_dir, "model.safetensors.index.json")
@@ -810,7 +1028,13 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
         return shards
 
     def _map_table(self) -> None:
-        """Map the checkpoint file and index its shards by first file row."""
+        """Map the checkpoint files holding the table and index its shards.
+
+        Shards stored back to back in one file form one segment (a row view
+        of that file); a table in one contiguous run is a single segment.
+        Checkpoints that split the table over several files, or put other
+        tensors between its shards, get one segment per run.
+        """
         checkpoint_dir = _resolve_checkpoint_dir(*self._checkpoint)
         shards = self._find_table_shards(checkpoint_dir)
         if not shards:
@@ -819,13 +1043,9 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
             )
         if sorted(shards) != list(range(len(shards))):
             raise ValueError("PLE table shards are not numbered 0..n-1")
-        paths = {path for path, _, _ in shards.values()}
-        if len(paths) != 1:
-            raise NotImplementedError("PLE table shards span several files")
 
         row_bytes = self.embedding_dim * self.weight.element_size()
         shard_rows = shards[0][2]["shape"][0]
-        row_starts: list[int] = []
         total_rows = 0
         for index in range(len(shards)):
             info = shards[index][2]
@@ -840,28 +1060,52 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
                 )
             if index < len(shards) - 1 and rows != shard_rows:
                 raise ValueError(f"PLE table shard {index} has {rows} rows")
-            begin = info["data_offsets"][0]
-            if begin % row_bytes:
-                raise ValueError(f"PLE table shard {index} is not row aligned")
-            row_starts.append(begin // row_bytes)
+            begin, end = info["data_offsets"]
+            if end - begin != rows * row_bytes:
+                raise ValueError(f"PLE table shard {index} is not {rows} whole rows")
             total_rows += rows
         if total_rows != self.org_vocab_size:
             raise ValueError(
                 f"PLE table has {total_rows} rows, expected {self.org_vocab_size}"
             )
 
-        (path,) = paths
-        data_start = shards[0][1]
-        with open(path, "rb") as f:
-            self._table_map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        # Rows are hashed, so read-ahead would only fetch unused neighbors.
-        self._table_map.madvise(mmap.MADV_RANDOM)
-        with warnings.catch_warnings():
-            # The map is read-only; nothing writes through this tensor.
-            warnings.simplefilter("ignore", UserWarning)
-            file_bytes = torch.frombuffer(self._table_map, dtype=torch.uint8)
-        data = file_bytes[data_start:]
-        self._rows = data[: data.numel() // row_bytes * row_bytes].view(-1, row_bytes)
+        # Runs of shards that follow each other in a file, in file order.
+        runs: list[tuple[str, int, int, list[int]]] = []  # path, start, end, shards
+        for index in sorted(
+            shards, key=lambda i: (shards[i][0], shards[i][2]["data_offsets"][0])
+        ):
+            path, data_start, info = shards[index]
+            begin, end = (data_start + o for o in info["data_offsets"])
+            if runs and runs[-1][0] == path and runs[-1][2] == begin:
+                runs[-1] = (path, runs[-1][1], end, runs[-1][3] + [index])
+            else:
+                runs.append((path, begin, end, [index]))
+
+        file_bytes: dict[str, torch.Tensor] = {}
+        for path in dict.fromkeys(run[0] for run in runs):
+            with open(path, "rb") as f:
+                table_map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            # Rows are hashed, so read-ahead would only fetch unused neighbors.
+            table_map.madvise(mmap.MADV_RANDOM)
+            self._table_maps.append(table_map)
+            with warnings.catch_warnings():
+                # The map is read-only; nothing writes through this tensor.
+                warnings.simplefilter("ignore", UserWarning)
+                file_bytes[path] = torch.frombuffer(table_map, dtype=torch.uint8)
+
+        segments: list[torch.Tensor] = []
+        shard_segments = [0] * len(shards)
+        row_starts = [0] * len(shards)
+        for segment, (path, begin, end, run_shards) in enumerate(runs):
+            segments.append(file_bytes[path][begin:end].view(-1, row_bytes))
+            for index in run_shards:
+                shard_begin = shards[index][1] + shards[index][2]["data_offsets"][0]
+                shard_segments[index] = segment
+                row_starts[index] = (shard_begin - begin) // row_bytes
+        self._segments = segments
+        self._shard_segments = None
+        if len(segments) > 1:
+            self._shard_segments = torch.tensor(shard_segments, dtype=torch.long)
         self._row_starts = torch.tensor(row_starts, dtype=torch.long)
         self._shard_rows = shard_rows
         self._ids_host = torch.empty(self._max_rows, dtype=torch.long, pin_memory=True)
@@ -872,33 +1116,75 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
             self._GATHER_THREADS, thread_name_prefix="ple-disk"
         )
         logger.info(
-            "Mapped PLE table of layer %d from %s: %d rows of %d bytes",
+            "Mapped PLE table of layer %d from %d file(s) in %s (%d segment(s)): "
+            "%d rows of %d bytes",
             self._layer_idx,
-            path,
+            len(file_bytes),
+            checkpoint_dir,
+            len(segments),
             total_rows,
             row_bytes,
         )
 
-    def _gather(self, file_rows: torch.Tensor, out: torch.Tensor) -> None:
+    def _gather(
+        self,
+        segment_rows: torch.Tensor,
+        out: torch.Tensor,
+        segments: torch.Tensor | None = None,
+    ) -> None:
+        assert self._segments is not None
         # Inference mode is thread-local and the buffers are inference tensors.
         with torch.inference_mode():
-            torch.index_select(self._rows, 0, file_rows, out=out)
+            if segments is None:
+                torch.index_select(self._segments[0], 0, segment_rows, out=out)
+                return
+            for segment in torch.unique(segments).tolist():
+                sel = (segments == segment).nonzero().squeeze(1)
+                out.index_copy_(
+                    0,
+                    sel,
+                    torch.index_select(self._segments[segment], 0, segment_rows[sel]),
+                )
 
     def _gather_rows(self, ids: torch.Tensor, staging: torch.Tensor) -> None:
         """Copy the table rows of host `ids` into `staging` on the pool."""
         assert self._pool is not None and self._row_starts is not None
         num_rows = ids.numel()
-        file_rows = self._row_starts[ids // self._shard_rows] + ids % self._shard_rows
-        step = max(self._MIN_ROWS_PER_TASK, -(-num_rows // self._GATHER_THREADS))
+        if _DISK_VERIFY:
+            # A bad id here means the producer wrote nothing (or garbage):
+            # name that instead of an IndexError on the shard table.
+            lo, hi = int(ids.min()), int(ids.max())
+            if lo < 0 or hi >= self.org_vocab_size:
+                raise RuntimeError(
+                    f"PLE disk gather: n-gram ids out of range [{lo}, {hi}] for a "
+                    f"table of {self.org_vocab_size} rows; the ids op did not "
+                    "fill its output"
+                )
+        shard = ids // self._shard_rows
+        file_rows = self._row_starts[shard] + ids % self._shard_rows
+        segments = None if self._shard_segments is None else self._shard_segments[shard]
+        # A decode step gathers 16 rows, often not in the page cache: tasks of
+        # 4 rows fault them in parallel (16 cold rows 0.77 ms against 2.55 ms
+        # on one thread) for 0.07 ms when they are cached (one row per task:
+        # 0.47 / 0.29 ms). Larger gathers keep tasks of _MIN_ROWS_PER_TASK.
+        min_rows = self._MIN_ROWS_PER_TASK
+        if num_rows < min_rows:
+            min_rows = 4
+        step = max(min_rows, -(-num_rows // self._GATHER_THREADS))
         tasks = [
             self._pool.submit(
                 self._gather,
                 file_rows[start : start + step],
                 staging[start : start + step],
+                None if segments is None else segments[start : start + step],
             )
             for start in range(step, num_rows, step)
         ]
-        self._gather(file_rows[:step], staging[:step])
+        self._gather(
+            file_rows[:step],
+            staging[:step],
+            None if segments is None else segments[:step],
+        )
         for task in tasks:
             task.result()
 
@@ -912,14 +1198,28 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
         self._gather_rows(ids, staging)
         return time.perf_counter() - t0
 
-    def prefetch_host_ids(self, ids: np.ndarray) -> None:
+    def _warm_task(self, ids: torch.Tensor) -> None:
+        # Fault the rows into the page cache; the bytes themselves are dropped.
+        if self._warm_buffer is None or self._warm_buffer.shape[0] < ids.numel():
+            self._warm_buffer = torch.empty(
+                self._max_rows, self._staging.shape[1], dtype=torch.uint8
+            )
+        self._gather_rows(ids, self._warm_buffer[: ids.numel()])
+
+    def prefetch_host_ids(
+        self, ids: np.ndarray, next_ids: np.ndarray | None = None
+    ) -> None:
         """Start gathering the rows of host-computed n-gram ids [T, heads].
 
         The next forward with the same id shape uses these rows instead of
         copying its ids to the host, so the gather overlaps the GPU work queued
         before it instead of following a stream sync.
+
+        `next_ids` (the following prompt chunk's ids) are read into the page
+        cache after this step's gather, while the GPU runs this step: a chunk
+        whose rows are cached gathers in tens of ms instead of ~0.5 s cold.
         """
-        if self._rows is None:
+        if self._segments is None:
             self._map_table()
         if ids.size > self._max_rows:
             self._pending = None
@@ -941,6 +1241,10 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
         assert self._coordinator is not None
         future = self._coordinator.submit(self._prefetch_task, host_ids, staging, event)
         self._pending = (ids.shape, host_ids, future, staging, event)
+        if next_ids is not None and 0 < next_ids.size <= self._max_rows:
+            self._coordinator.submit(
+                self._warm_task, torch.from_numpy(next_ids.reshape(-1))
+            )
 
     def start_prefetch(self, ngram_ids: torch.Tensor) -> None:
         raise RuntimeError("Disk PLE embedding does not support prefetch")
@@ -950,7 +1254,7 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
 
     def forward(self, ngram_ids: torch.Tensor) -> torch.Tensor:
         """Gather the rows for `ngram_ids` on the host and return them on device."""
-        if self._rows is None:
+        if self._segments is None:
             self._map_table()
         assert self._pool is not None
         assert self._ids_host is not None and self._staging is not None
@@ -979,7 +1283,8 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
                 (t2 - t1) * 1e3,
             )
         rows = staging.view(self.weight.dtype).view(*ngram_ids.shape, -1)
-        return rows.to(ngram_ids.device, non_blocking=True)
+        rows = rows.to(ngram_ids.device, non_blocking=True)
+        return self.embedding_method.decode_disk_rows(self, ngram_ids, rows)
 
     def _finish_prefetch(
         self,
@@ -1008,7 +1313,7 @@ class Qwen4ExpPLEDiskEmbedding(Qwen4ExpPLEEmbedding):
         rows = staging.view(self.weight.dtype).view(*ngram_ids.shape, -1)
         rows = rows.to(ngram_ids.device, non_blocking=True)
         event.record()
-        return rows
+        return self.embedding_method.decode_disk_rows(self, ngram_ids, rows)
 
 
 @triton.jit

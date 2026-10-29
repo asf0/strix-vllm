@@ -2904,6 +2904,7 @@ def _build_amd_ngram_embedding(
     device: str,
     cpu_offload: bool,
     fp8_checkpoint: bool,
+    table_dtype: str = "auto",
 ) -> tuple[amd_ple_layer.Qwen4ExpNGramEmbedding, torch.Tensor]:
     """Construct and load a small AMD embedding through its checkpoint loader."""
     _mock_etp_group(monkeypatch)
@@ -2919,7 +2920,11 @@ def _build_amd_ngram_embedding(
     monkeypatch.setattr(
         amd_ple_layer,
         "get_current_vllm_config",
-        lambda: SimpleNamespace(engram_config=SimpleNamespace(cpu_offload=cpu_offload)),
+        lambda: SimpleNamespace(
+            engram_config=SimpleNamespace(
+                cpu_offload=cpu_offload, disk_offload=False, table_dtype=table_dtype
+            )
+        ),
     )
     config = Qwen4ExpTextConfig(
         ngram_size=3,
@@ -2959,7 +2964,7 @@ def _build_amd_ngram_embedding(
     loaded_weight = (
         torch.arange(embedding.org_vocab_size * embedding.embedding_dim)
         .reshape(embedding.org_vocab_size, embedding.embedding_dim)
-        .to(embedding.weight.dtype)
+        .to(torch.bfloat16 if table_dtype == "int8" else embedding.weight.dtype)
     )
     shard_size = (embedding.org_vocab_size + 1) // 2
     weights = [
@@ -2967,6 +2972,8 @@ def _build_amd_ngram_embedding(
         for i, shard in enumerate(loaded_weight.split(shard_size))
     ]
     expected_loaded = {"ngram_embedding.weight"}
+    if table_dtype == "int8":
+        expected_loaded.add("ngram_embedding.weight_scale")
     if fp8_checkpoint:
         weights.append(("ngram_embedding.weight_scale", torch.tensor([0.25])))
         expected_loaded.add("ngram_embedding.weight_scale")
@@ -3166,3 +3173,134 @@ def test_amd_ngram_embedding_matches_reference_under_compile(
     )
     expected = loaded_weight[ngram_ids.cpu()].flatten(-2).to(device)
     torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
+
+
+def test_amd_disk_lookup_hashes_the_ids_it_gathers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The disk lookup must gather rows for ids it hashed, not ids it was handed.
+
+    It runs eagerly between CUDA graph segments. While a segment is captured
+    its kernels do not run, so an ids buffer that a kernel in the segment
+    before it fills holds whatever the graph pool left there (a row number of
+    7.3e12 in one bf16 reference run). The op hashes the ids from the model's
+    input buffers itself, so the buffer it receives is only an output.
+    """
+    module, loaded_weight = _build_amd_ngram_embedding(
+        monkeypatch, device="cpu", cpu_offload=False, fp8_checkpoint=False
+    )
+
+    def hash_ids(*, output: torch.Tensor, **kwargs) -> torch.Tensor:
+        return output.copy_(_reference_ngram_ids(**kwargs))
+
+    # The Triton hash is GPU only; the reference computes the same ids.
+    monkeypatch.setattr(amd_ple_layer, "ple_ngram_ids", hash_ids)
+    embedding = module.ngram_embedding
+    lookup = embedding.forward
+    gathered: list[torch.Tensor] = []
+
+    def disk_gather(ngram_ids: torch.Tensor) -> torch.Tensor:
+        # Qwen4ExpPLEDiskEmbedding turns each id into a file row on the host.
+        gathered.append(ngram_ids.clone())
+        assert 0 <= int(ngram_ids.min()) <= int(ngram_ids.max()) < (
+            embedding.org_vocab_size
+        )
+        return lookup(ngram_ids)
+
+    monkeypatch.setattr(embedding, "forward", disk_gather)
+
+    query_start_loc = torch.tensor([0, 3, 4], dtype=torch.int32)
+    input_ids = torch.tensor([9, 0, 11, 12], dtype=torch.int32)
+    ngram_context = torch.tensor([[5, 6], [0, 7]], dtype=torch.int32)
+    # What an unreplayed graph segment leaves in the ids buffer.
+    ngram_ids = torch.full(
+        (input_ids.numel(), module.ngram_heads), 7364233523648, dtype=torch.int64
+    )
+    output = torch.full(
+        (input_ids.numel(), module.embedding_dim), float("nan"), dtype=torch.bfloat16
+    )
+    amd_ple_layer.qwen4_exp_amd_ple_ngram_embedding_disk(
+        input_ids,
+        query_start_loc,
+        ngram_context,
+        ngram_ids,
+        output,
+        module.layer_name,
+    )
+
+    expected_ids = _reference_ngram_ids(
+        input_ids=input_ids,
+        query_start_loc=query_start_loc,
+        ngram_context=ngram_context,
+        layer_multipliers=module.layer_multipliers,
+        ngram_heads_vocab_sizes=module.ngram_heads_vocab_sizes,
+        ngram_heads_offsets=module.ngram_heads_offsets,
+        eos_token_id=module.eos_token_id,
+        heads_per_ngram=module.heads_per_ngram,
+    )
+    assert len(gathered) == 1
+    torch.testing.assert_close(gathered[0], expected_ids, rtol=0, atol=0)
+    torch.testing.assert_close(ngram_ids, expected_ids, rtol=0, atol=0)
+    expected = loaded_weight[expected_ids].flatten(-2)
+    torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cpu", id="cpu"),
+        pytest.param(
+            "cuda:0",
+            id="gpu",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA or ROCm"
+            ),
+        ),
+    ],
+)
+def test_amd_table_dtype_int8_quantizes_a_bf16_table_while_loading(
+    monkeypatch: pytest.MonkeyPatch, device: str
+) -> None:
+    """Engram table_dtype='int8' stores a bf16 table as int8 rows + fp16 scales."""
+    module, loaded_weight = _build_amd_ngram_embedding(
+        monkeypatch,
+        device=device,
+        cpu_offload=False,
+        fp8_checkpoint=False,
+        table_dtype="int8",
+    )
+    embedding = module.ngram_embedding
+    assert module.quantize_table_on_load
+    assert embedding.weight.dtype == torch.int8
+    assert embedding.weight_scale.dtype == torch.float16
+    rows = embedding.org_vocab_size
+    w = loaded_weight.float()
+    # Scale: absmax / 127 rounded up to fp16, so no code clips past 127.
+    scale = embedding.weight_scale[:rows].float().cpu()
+    exact = w.abs().amax(1, keepdim=True) / 127.0
+    assert bool((scale >= exact).all())
+    assert bool((scale.half().float() == scale).all())
+    codes = embedding.weight[:rows].cpu()
+    assert int(codes.abs().max()) <= 127
+    expected_codes = torch.where(
+        scale == 0, torch.zeros_like(w), (w / torch.where(scale == 0, 1.0, scale))
+    ).round().clamp(-127, 127).to(torch.int8)
+    torch.testing.assert_close(codes, expected_codes, rtol=0, atol=0)
+    # A lookup decodes each row to within half a code step.
+    ids = torch.arange(rows, device=device).view(rows, 1)
+    decoded = embedding.quant_method.embedding(embedding, ids).view(rows, -1)
+    err = (decoded.float().cpu() - w).abs()
+    assert bool((err <= scale * 0.5 + w.abs() * 2**-8 + 1e-6).all())
+
+
+def test_amd_table_dtype_int8_refuses_fp8_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="needs a bf16 or int8 PLE table"):
+        _build_amd_ngram_embedding(
+            monkeypatch,
+            device="cpu",
+            cpu_offload=False,
+            fp8_checkpoint=True,
+            table_dtype="int8",
+        )
