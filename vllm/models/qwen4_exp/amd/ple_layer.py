@@ -42,6 +42,8 @@ from vllm.v1.attention.backends.short_conv_attn import (
 
 from ..common.ngram_embedding import (
     Qwen4ExpPLEDeviceEmbedding,
+    Qwen4ExpPLEDiskEmbedding,
+    Qwen4ExpPLEEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
     Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
@@ -259,11 +261,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "checkpoint with a BF16 or FP8 PLE table."
             )
         engram_config = get_current_vllm_config().engram_config
-        embedding_cls = (
-            Qwen4ExpPLEPinnedHostEmbedding
-            if engram_config is not None and engram_config.cpu_offload
-            else Qwen4ExpPLEDeviceEmbedding
-        )
+        embedding_cls: type[Qwen4ExpPLEEmbedding]
+        if engram_config is not None and engram_config.disk_offload:
+            embedding_cls = Qwen4ExpPLEDiskEmbedding
+        elif engram_config is not None and engram_config.cpu_offload:
+            embedding_cls = Qwen4ExpPLEPinnedHostEmbedding
+        else:
+            embedding_cls = Qwen4ExpPLEDeviceEmbedding
         # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
         self.use_reduce_scatter = (
             self.use_sequence_parallel
@@ -305,6 +309,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             embeddings = sp_shard(embeddings)
         return embeddings.view(output_dtype)
 
+    @eager_break_during_capture
+    def _disk_lookup(self, ngram_ids: torch.Tensor) -> torch.Tensor:
+        """Gather disk-offloaded PLE rows on the host."""
+        return self.ngram_embedding(ngram_ids).flatten(-2)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -323,7 +332,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             heads_per_ngram=self.heads_per_ngram,
         )
         embedding = self.ngram_embedding
-        if embedding.supports_prefetch:
+        if isinstance(embedding, Qwen4ExpPLEDiskEmbedding):
+            output = self._disk_lookup(ngram_ids)
+        elif embedding.supports_prefetch:
             output = embedding.sync_lookup(ngram_ids).flatten(-2)
         else:
             output = embedding(ngram_ids).flatten(-2)
@@ -357,6 +368,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 loaded.add(name)
                 continue
             if name.startswith(shard_prefix) and name.endswith(".weight"):
+                if isinstance(self.ngram_embedding, Qwen4ExpPLEDiskEmbedding):
+                    continue
                 shard_text = name[len(shard_prefix) : -len(".weight")]
                 if not shard_text.isdigit():
                     regular_weights.append((name, loaded_weight))
@@ -394,6 +407,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 
         if regular_weights:
             loaded.update(AutoWeightsLoader(self).load_weights(regular_weights))
+        if isinstance(self.ngram_embedding, Qwen4ExpPLEDiskEmbedding):
+            # The rows are read from the checkpoint at lookup time.
+            loaded.add("ngram_embedding.weight")
         return loaded
 
 
