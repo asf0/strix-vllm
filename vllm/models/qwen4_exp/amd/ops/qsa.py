@@ -57,6 +57,14 @@ def _fp8_few_cus_profile(
     return tuple(profile) or None
 
 
+def _on_rdna() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1x
+
+    return on_gfx1x()
+
+
 @triton.jit
 def _qsa_mqa_paged_kernel(
     q_ptr,
@@ -404,9 +412,15 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     FP8_PV_DOTS: tl.constexpr,
     P_SCALE: tl.constexpr,
     SCAN_BLOCK: tl.constexpr = 256,
+    HEADS_FIRST: tl.constexpr = False,
 ) -> None:
-    row = tl.program_id(0)
-    kv_head = tl.program_id(1)
+    if HEADS_FIRST:
+        # Grid (kv_heads, rows, splits): a row's heads run back to back.
+        kv_head = tl.program_id(0)
+        row = tl.program_id(1)
+    else:
+        row = tl.program_id(0)
+        kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
@@ -1351,6 +1365,7 @@ def qsa_sparse_paged_attention(
         block_m = max(block_m, 16)
     small_profile_limit = 8 if block_m <= 8 else 4
 
+    heads_first = False
     few_cus_profile = (
         _fp8_few_cus_profile(base_programs, cdna_version) if fp8_qk_dots else None
     )
@@ -1389,6 +1404,13 @@ def qsa_sparse_paged_attention(
         block_n, target_splits, partial_warps = 64, 8, 2
     elif base_programs <= 512:
         block_n, target_splits, partial_warps = 64, 4, 2
+    elif _on_rdna():
+        # gfx1151, 16k-row prefill: 2.6x over the 64-column tile. The gather
+        # is latency-bound and the narrow tile fits more programs per CU.
+        block_n, target_splits, partial_warps = 16, 1, 4
+        # A token's K/V rows of both KV heads share 1 KiB; fetching them back
+        # to back is another 1.05x (16k context) to 1.9x (128k).
+        heads_first = True
     else:
         block_n, target_splits, partial_warps = 64, 1, 2
         if cdna_version in (3, 4):
@@ -1419,7 +1441,11 @@ def qsa_sparse_paged_attention(
             device=q.device,
         )
 
-    partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
+    partial_grid = (
+        (k_cache.shape[2], q.shape[0], num_splits)
+        if heads_first
+        else (q.shape[0], k_cache.shape[2], num_splits)
+    )
     _qsa_sparse_paged_gqa_splitk_kernel[partial_grid](
         q,
         k_cache,
@@ -1460,6 +1486,7 @@ def qsa_sparse_paged_attention(
         FP8_PV_DOTS=fp8_pv_dots,
         # P <= 1: the largest power of two below both e4m3 maxima (240, 448).
         P_SCALE=128.0 if fp8_pv_dots else 1.0,
+        HEADS_FIRST=heads_first,
         num_warps=partial_warps,
         num_stages=partial_stages,
     )
