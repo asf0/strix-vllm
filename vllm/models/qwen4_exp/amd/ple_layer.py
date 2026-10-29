@@ -45,8 +45,11 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLEDiskEmbedding,
     Qwen4ExpPLEEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
+    Qwen4ExpPLEInt8EmbeddingMethod,
     Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
+    Qwen4ExpPLEUnquantizedEmbeddingMethod,
+    quantize_ple_rows_int8,
 )
 from ..common.ops.ple import ple_conv, ple_gate, ple_ngram_ids
 
@@ -261,6 +264,24 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "checkpoint with a BF16 or FP8 PLE table."
             )
         engram_config = get_current_vllm_config().engram_config
+        # table_dtype="int8": a bf16 table is quantized to int8 rows while
+        # loading (see load_weights); an int8 checkpoint table loads as is.
+        self.quantize_table_on_load = False
+        if getattr(engram_config, "table_dtype", "auto") == "int8":
+            if isinstance(embedding_quant_method, Qwen4ExpPLEUnquantizedEmbeddingMethod):
+                if engram_config.disk_offload:
+                    raise ValueError(
+                        "Engram table_dtype='int8' quantizes the PLE table while "
+                        "loading; disk_offload reads the checkpoint's own rows, "
+                        "so the two cannot be combined"
+                    )
+                embedding_quant_method = Qwen4ExpPLEInt8EmbeddingMethod()
+                self.quantize_table_on_load = True
+            elif not isinstance(embedding_quant_method, Qwen4ExpPLEInt8EmbeddingMethod):
+                raise ValueError(
+                    "Engram table_dtype='int8' needs a bf16 or int8 PLE table, "
+                    f"got {type(embedding_quant_method).__name__}"
+                )
         embedding_cls: type[Qwen4ExpPLEEmbedding]
         if engram_config is not None and engram_config.disk_offload:
             embedding_cls = Qwen4ExpPLEDiskEmbedding
@@ -310,19 +331,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         return embeddings.view(output_dtype)
 
     @eager_break_during_capture
-    def _disk_lookup(self, ngram_ids: torch.Tensor) -> torch.Tensor:
-        """Gather disk-offloaded PLE rows on the host."""
-        return self.ngram_embedding(ngram_ids).flatten(-2)
-
-    def forward(
+    def _disk_lookup(
         self,
         input_ids: torch.Tensor,
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return full embeddings or a token shard after combining vocabulary owners."""
+        output: torch.Tensor,
+    ) -> None:
+        """Hash n-gram ids and gather disk-offloaded PLE rows on the host."""
         ngram_ids = ple_ngram_ids(
-            input_ids=input_ids.reshape(-1),
+            input_ids=input_ids,
             query_start_loc=query_start_loc,
             ngram_context=ngram_context,
             layer_multipliers=self.layer_multipliers,
@@ -331,13 +349,39 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             eos_token_id=self.eos_token_id,
             heads_per_ngram=self.heads_per_ngram,
         )
+        output.copy_(self.ngram_embedding(ngram_ids).flatten(-2))
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        ngram_context: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return full embeddings or a token shard after combining vocabulary owners."""
+        input_ids = input_ids.reshape(-1)
         embedding = self.ngram_embedding
         if isinstance(embedding, Qwen4ExpPLEDiskEmbedding):
-            output = self._disk_lookup(ngram_ids)
-        elif embedding.supports_prefetch:
-            output = embedding.sync_lookup(ngram_ids).flatten(-2)
+            output = torch.empty(
+                (input_ids.shape[0], self.embedding_dim),
+                dtype=embedding.embedding_method.lookup_dtype(embedding),
+                device=input_ids.device,
+            )
+            self._disk_lookup(input_ids, query_start_loc, ngram_context, output)
         else:
-            output = embedding(ngram_ids).flatten(-2)
+            ngram_ids = ple_ngram_ids(
+                input_ids=input_ids,
+                query_start_loc=query_start_loc,
+                ngram_context=ngram_context,
+                layer_multipliers=self.layer_multipliers,
+                ngram_heads_vocab_sizes=self.ngram_heads_vocab_sizes,
+                ngram_heads_offsets=self.ngram_heads_offsets,
+                eos_token_id=self.eos_token_id,
+                heads_per_ngram=self.heads_per_ngram,
+            )
+            if embedding.supports_prefetch:
+                output = embedding.sync_lookup(ngram_ids).flatten(-2)
+            else:
+                output = embedding(ngram_ids).flatten(-2)
         if not self.use_sequence_parallel:
             return output
         return self._sp_shard_embeddings(output)
@@ -367,10 +411,20 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 buffer.copy_(loaded_weight.to(device=buffer.device, dtype=buffer.dtype))
                 loaded.add(name)
                 continue
-            if name.startswith(shard_prefix) and name.endswith(".weight"):
-                if isinstance(self.ngram_embedding, Qwen4ExpPLEDiskEmbedding):
+            # int8 tables: per-row scales split like the rows; disk-offloaded
+            # tables load them too (the rows stay in the checkpoint).
+            is_shard_scale = name.startswith(shard_prefix) and name.endswith(
+                ".weight_scale"
+            )
+            if is_shard_scale or (
+                name.startswith(shard_prefix) and name.endswith(".weight")
+            ):
+                suffix = ".weight_scale" if is_shard_scale else ".weight"
+                if not is_shard_scale and isinstance(
+                    self.ngram_embedding, Qwen4ExpPLEDiskEmbedding
+                ):
                     continue
-                shard_text = name[len(shard_prefix) : -len(".weight")]
+                shard_text = name[len(shard_prefix) : -len(suffix)]
                 if not shard_text.isdigit():
                     regular_weights.append((name, loaded_weight))
                     continue
@@ -389,19 +443,45 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     0,
                     min(shard_size, embedding.org_vocab_size - checkpoint_start),
                 )
-                expected_shape = (expected_rows, embedding.embedding_dim)
+                param = embedding.weight_scale if is_shard_scale else embedding.weight
+                expected_shape = (expected_rows, param.shape[1])
                 if tuple(loaded_weight.shape) != expected_shape:
                     raise ValueError(
                         f"Shape mismatch for PLE embedding shard {shard_index}: "
                         f"expected {expected_shape}, got "
                         f"{tuple(loaded_weight.shape)}"
                     )
-                embedding.weight.weight_loader(
-                    embedding.weight,
+                if self.quantize_table_on_load and not is_shard_scale:
+                    # Quantize on the GPU when there is one (a 38 GiB bf16
+                    # table is minutes of work on the host).
+                    device = (
+                        torch.device("cuda", torch.cuda.current_device())
+                        if torch.cuda.is_available()
+                        else torch.device("cpu")
+                    )
+                    rows, scales = quantize_ple_rows_int8(loaded_weight.to(device))
+                    for target, data in (
+                        (embedding.weight, rows),
+                        (embedding.weight_scale, scales),
+                    ):
+                        target.weight_loader(
+                            target, data, checkpoint_start=checkpoint_start
+                        )
+                    del rows, scales
+                    loaded.update(
+                        ("ngram_embedding.weight", "ngram_embedding.weight_scale")
+                    )
+                    continue
+                param.weight_loader(
+                    param,
                     loaded_weight,
                     checkpoint_start=checkpoint_start,
                 )
-                loaded.add("ngram_embedding.weight")
+                loaded.add(
+                    "ngram_embedding.weight_scale"
+                    if is_shard_scale
+                    else "ngram_embedding.weight"
+                )
                 continue
             regular_weights.append((name, loaded_weight))
 

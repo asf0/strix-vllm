@@ -55,6 +55,14 @@ class EngramConfig:
     of the table file (TP=1); the lookup syncs the host, so full CUDA graphs
     fall back to piecewise."""
 
+    table_dtype: Literal["auto", "int8"] = "auto"
+    """Storage of Qwen4Exp PLE tables (ROCm). `auto` keeps the checkpoint's
+    format. `int8` stores a bf16 table as symmetric int8 rows with one fp16 scale per
+    row, quantized while loading: about half the memory (a 38 GiB table takes
+    19.4 GiB). A table the checkpoint already stores as int8 loads as it is;
+    FP8 and NVFP4 tables are refused. Not with disk_offload, which reads the
+    checkpoint's own rows."""
+
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.
     Otherwise, each DP rank has a separate TP-sharded embedding replica."""
