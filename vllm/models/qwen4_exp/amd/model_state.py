@@ -30,7 +30,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
         super().__init__(vllm_config, model, encoder_cache, device)
         config = self.model_config.hf_text_config
         self.uses_ngram_embedding = bool(config.ple_layer_ids)
-        self._disk_ple: list[tuple[nn.Module, Qwen4ExpPLEDiskEmbedding]] = []
+        self.host_staged_modules: list[tuple[nn.Module, Qwen4ExpPLEDiskEmbedding]] = []
         self._ple_hash_params: list[tuple[np.ndarray, ...]] | None = None
         self._host_prefill_tokens: dict[str, np.ndarray] = {}
         if not self.uses_ngram_embedding:
@@ -58,7 +58,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
         )
         # Disk-offloaded n-gram table: hash pure-prefill steps on the host and
         # start their row gather here, before the GPU reaches the PLE layer.
-        self._disk_ple = [
+        self.host_staged_modules = [
             (module, module.ngram_embedding)
             for module in model.modules()
             if isinstance(
@@ -101,7 +101,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
-        if self._disk_ple and new_req_data.prefill_token_ids is not None:
+        if self.host_staged_modules and new_req_data.prefill_token_ids is not None:
             self._host_prefill_tokens[new_req_data.req_id] = np.asarray(
                 new_req_data.prefill_token_ids, dtype=np.int64
             )
@@ -139,19 +139,23 @@ class Qwen4ExpModelState(MambaHybridModelState):
         num_reqs = input_batch.num_reqs
         if not num_reqs or input_batch.num_draft_tokens:
             return
-        ctx = self.ngram_context_len
         starts = input_batch.num_computed_prefill_tokens_np[:num_reqs]
         lens = input_batch.num_scheduled_tokens[:num_reqs]
-        spans = []
+        spans, next_spans = [], []
         for i, req_id in enumerate(input_batch.req_ids[:num_reqs]):
             tokens = self._host_prefill_tokens.get(req_id)
             start, length = int(starts[i]), int(lens[i])
             # Only steps whose every token is a known prefill token.
             if tokens is None or start + length > tokens.size:
                 return
-            context = tokens[max(0, start - ctx) : start]
-            pad = np.full(ctx - context.size, self.ngram_eos_token_id, dtype=np.int64)
-            spans.append(np.concatenate([pad, context, tokens[start : start + length]]))
+            spans.append(self._ngram_span(tokens, start, length))
+            # The request's next prompt chunk, assumed the same size, for the
+            # page-cache warm-up.
+            nxt = start + length
+            if nxt < tokens.size:
+                next_spans.append(
+                    self._ngram_span(tokens, nxt, min(length, tokens.size - nxt))
+                )
         if self._ple_hash_params is None:
             self._ple_hash_params = [
                 (
@@ -159,16 +163,30 @@ class Qwen4ExpModelState(MambaHybridModelState):
                     owner.ngram_heads_vocab_sizes.cpu().numpy(),
                     owner.ngram_heads_offsets.cpu().numpy(),
                 )
-                for owner, _ in self._disk_ple
+                for owner, _ in self.host_staged_modules
             ]
-        for (owner, embedding), params in zip(self._disk_ple, self._ple_hash_params):
-            ids = np.concatenate(
-                [
-                    self._host_ngram_ids(span, *params, owner.heads_per_ngram)
-                    for span in spans
-                ]
+        for (owner, embedding), params in zip(
+            self.host_staged_modules, self._ple_hash_params
+        ):
+            ids, next_ids = (
+                np.concatenate(
+                    [
+                        self._host_ngram_ids(span, *params, owner.heads_per_ngram)
+                        for span in group
+                    ]
+                )
+                if group
+                else None
+                for group in (spans, next_spans)
             )
-            embedding.prefetch_host_ids(ids)
+            embedding.prefetch_host_ids(ids, next_ids)
+
+    def _ngram_span(self, tokens: np.ndarray, start: int, length: int) -> np.ndarray:
+        """The EOS-padded n-gram context before `start`, then `length` tokens."""
+        ctx = self.ngram_context_len
+        context = tokens[max(0, start - ctx) : start]
+        pad = np.full(ctx - context.size, self.ngram_eos_token_id, dtype=np.int64)
+        return np.concatenate([pad, context, tokens[start : start + length]])
 
     def prepare_inputs(
         self,
@@ -178,7 +196,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
         model_inputs = super().prepare_inputs(input_batch, req_states)
         if not self.uses_ngram_embedding:
             return model_inputs
-        if self._disk_ple:
+        if self.host_staged_modules:
             self._prefetch_disk_ple(input_batch)
 
         num_reqs_padded = input_batch.num_reqs_after_padding
