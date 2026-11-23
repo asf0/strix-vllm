@@ -343,7 +343,7 @@ class Inkling2MoE(nn.Module):
         experts_prefix = f"{prefix}.experts" if prefix else ""
         self.experts = Inkling2Experts(config, quant_format, prefix=experts_prefix)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, pass_idx: int = 0) -> torch.Tensor:
         """bf16 [T, H] -> bf16 [T, H], reduced over the expert-parallel group.
         Padding tokens (`is_padding` of the forward context) are routed to
         no expert and come out as 0."""
