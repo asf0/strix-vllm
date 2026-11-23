@@ -9,6 +9,7 @@ import math
 
 import torch
 
+from vllm.platforms.rocm import on_gfx1x
 from vllm.triton_utils import tl, tldevice, triton
 
 from .linear import _k_group_tile, k_group_partials
@@ -659,7 +660,9 @@ def route(
     head = 1 << (hidden.bit_length() - 1)
     tail = hidden - head
     assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
-    if tokens <= FUSED_ROUTING_MAX_TOKENS:
+    # The fused kernel's programs spin on each other's completion counters,
+    # which hangs on RDNA (gfx1151); it takes the unfused kernels there.
+    if tokens <= FUSED_ROUTING_MAX_TOKENS and not on_gfx1x():
         assert plan.tile >= tokens
         groups = triton.cdiv(hidden, 1024)
         block_n = 32
@@ -696,7 +699,7 @@ def route(
             max_ctas=plan.max_ctas,
             QUANTIZE=quantize,
             num_warps=4,
-            num_stages=4,
+            num_stages=2 if on_gfx1x() else 4,
             enable_fp_fusion=False,
             launch_cooperative_grid=True,
         )

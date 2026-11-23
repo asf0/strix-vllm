@@ -12,6 +12,7 @@ returned as is (fp32) without a norm weight.
 
 import torch
 
+from vllm.platforms.rocm import on_gfx1x
 from vllm.triton_utils import tl, tldevice, triton
 
 
@@ -298,5 +299,8 @@ def attn_res(
             *args, **meta, BLOCK_A=block_a, BLOCK_B=block_b, num_warps=8
         )
     else:
-        _attn_res_kernel[grid](*args, **meta, BLOCK_D=1024, num_warps=4)
+        # RDNA: the whole row in one block (gfx1151, 5k tokens: 2-12% faster
+        # over the model's stack / query / norm variants, same output).
+        block_d = triton.next_power_of_2(d) if on_gfx1x() else 1024
+        _attn_res_kernel[grid](*args, **meta, BLOCK_D=block_d, num_warps=4)
     return out
