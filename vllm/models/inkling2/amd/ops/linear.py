@@ -5,6 +5,7 @@
 
 import torch
 
+from vllm.platforms.rocm import on_gfx1x
 from vllm.triton_utils import tl, triton
 
 
@@ -128,8 +129,8 @@ def k_group_partials(
         split,
         num_warps=4 if block_n <= 64 else 8,
         # Two stages of the largest tiles fit in the LDS of gfx942 (64 KB) and
-        # gfx950 (160 KB).
-        num_stages=2,
+        # gfx950 (160 KB); RDNA's 64 KB fits one of the 128-wide tiles.
+        num_stages=1 if on_gfx1x() and block_n == 128 else 2,
         enable_fp_fusion=False,
     )
     return out

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm.platforms.rocm import on_gfx950
+from vllm.platforms.rocm import on_gfx1x, on_gfx950
 from vllm.triton_utils import tl, triton
 
 from .mxfp8 import _scale_offsets
@@ -137,7 +137,18 @@ def bmm(
     tile = plan.tile
     bm = min(max(tile, 16), 128)
     bn = 128 if n % 128 == 0 else 64
-    bk = 256 if k % 256 == 0 and bm >= 64 else 128
+    # RDNA's 64 KB of LDS: 128-wide K tiles, one stage for the largest tiles.
+    small_lds = on_gfx1x()
+    bk = 256 if k % 256 == 0 and bm >= 64 and not small_lds else 128
+    # Two stages of the 128 x 128 x 256 block need 66,560 B of LDS: gfx950
+    # has 160 KB, gfx942 64 KB. gfx942's smaller blocks fit two stages,
+    # but they slowed decode by 4-13% from 16 requests up on MI300X.
+    if on_gfx950():
+        num_stages = 2
+    elif small_lds:
+        num_stages = 1 if bm == 128 else 2
+    else:
+        num_stages = 1
     assert n % bn == 0 and k % bk == 0
     sub = tile // bm if tile >= bm else 1
     _mxfp8_bmm_kernel[(n // bn, plan.max_ctas * sub)](
@@ -155,9 +166,6 @@ def bmm(
         BN=bn,
         BK=bk,
         num_warps=8 if bm == 128 and bk == 256 else 4,
-        # Two stages of the 128 x 128 x 256 block need 66,560 B of LDS: gfx950
-        # has 160 KB, gfx942 64 KB. gfx942's smaller blocks fit two stages,
-        # but they slowed decode by 4-13% from 16 requests up on MI300X.
-        num_stages=2 if on_gfx950() else 1,
+        num_stages=num_stages,
     )
     return out
