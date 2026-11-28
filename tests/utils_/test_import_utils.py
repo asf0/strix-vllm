@@ -94,6 +94,12 @@ class TestHasModule:
         ):
             assert _has_module("fake_parent.child") is False
 
+    def test_missing_parent_package_is_not_reported_as_broken(self, caplog_vllm):
+        """An uninstalled package (`torchcodec.decoders` without torchcodec) is
+        simply unavailable: no "found but failed to import" warning."""
+        assert _has_module("nonexistent_parent_xyz_12345.child") is False
+        assert "failed to import" not in caplog_vllm.text
+
     def test_result_is_cached(self):
         """Verify the @cache decorator prevents repeated imports."""
         _has_module("json")  # prime the cache
