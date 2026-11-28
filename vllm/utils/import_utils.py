@@ -413,7 +413,11 @@ def _has_module(module_name: str) -> bool:
         if importlib.util.find_spec(module_name) is None:
             return False
         importlib.import_module(module_name)
-    except Exception:
+    except Exception as e:
+        missing = e.name if isinstance(e, ModuleNotFoundError) else None
+        if missing and f"{module_name}.".startswith(f"{missing}."):
+            # The module or its parent package is not installed.
+            return False
         logger.warning(
             "Module %s was found but failed to import", module_name, exc_info=True
         )
