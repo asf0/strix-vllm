@@ -180,6 +180,33 @@ class Inkling2ModelConfig(PreTrainedConfig):
             return [layer_id + (passes - 1) * len(core)]
         return [layer_id + p * len(core) for p in range(passes)]
 
+    def resolve_dflash_capture_layers(self, layer_ids: list[int] | None) -> list[int]:
+        """The target features a DFlash draft (`dflash_config.target_layer_ids`)
+        reads, as `aux_hidden_state_layers`: the DSpark convention, used as is
+        (no +1 shift). Each id below `num_layer_visits` is a layer visit (loop
+        passes counted) whose input, the AttnRes partial block, is captured;
+        the last id must be `num_layer_visits`, the final-norm output, which
+        the model appends after the captures."""
+        ids = list(layer_ids or [])
+        if (
+            not ids
+            or ids != sorted(set(ids))
+            or ids[0] < 0
+            or ids[-1] != self.num_layer_visits
+        ):
+            raise ValueError(
+                "Inkling2 DFlash target_layer_ids must be sorted, unique layer "
+                f"visits ending with {self.num_layer_visits} (the final-norm "
+                f"output), got {ids}"
+            )
+        loop = self.loop_config
+        if loop is not None and self.num_loop_passes != loop["num_passes"]:
+            raise ValueError(
+                "Inkling2 DFlash drafts read hidden states at fixed layer visits; "
+                f"serve them at the checkpoint's {loop['num_passes']} loop passes"
+            )
+        return ids
+
 
 class Inkling2MMConfig(PreTrainedConfig):
     model_type = "inkling2"
