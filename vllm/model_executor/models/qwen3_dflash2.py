@@ -464,6 +464,30 @@ def _score_edges_reference(
     )
 
 
+SELECTOR_SOFTCAP_MODES = ("before_correction", "after_correction")
+
+
+def dflash2_softcaps(draft_config: dict) -> tuple[float | None, float | None]:
+    """Where `final_logit_softcapping` applies: `(unary, score)` caps.
+
+    `selector_softcap_mode` "before_correction" (the default) caps the
+    candidates' unary logits before the selector adds its edge correction;
+    "after_correction" (Inkling-2-Mini-DFlash2) caps the corrected scores.
+    """
+    softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
+    mode = draft_config.get("selector_softcap_mode") or "before_correction"
+    if mode not in SELECTOR_SOFTCAP_MODES:
+        raise ValueError(
+            f"selector_softcap_mode must be one of {SELECTOR_SOFTCAP_MODES}, "
+            f"got {mode!r}"
+        )
+    if softcap <= 0:
+        return None, None
+    if mode == "after_correction":
+        return None, softcap
+    return softcap, None
+
+
 @support_torch_compile
 class CandidateSelector(nn.Module):
     def __init__(
@@ -474,9 +498,12 @@ class CandidateSelector(nn.Module):
         top_k: int,
         params_dtype: torch.dtype,
         prefix: str,
+        score_softcap: float | None = None,
     ) -> None:
         super().__init__()
         self.top_k = top_k
+        # Caps the corrected scores (selector_softcap_mode "after_correction").
+        self.score_softcap = score_softcap
         self.predecessor_codebook = nn.Parameter(
             torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
         )
@@ -501,7 +528,7 @@ class CandidateSelector(nn.Module):
         anchor_token_ids: torch.Tensor,
     ) -> torch.Tensor:
         hidden = self.hidden_projection(hidden_states)
-        return _score_edges(
+        scores = _score_edges(
             self.predecessor_codebook,
             self.successor_codebook,
             candidate_ids,
@@ -510,6 +537,9 @@ class CandidateSelector(nn.Module):
             anchor_token_ids,
             self.top_k,
         )
+        if self.score_softcap is not None:
+            scores = torch.tanh(scores / self.score_softcap) * self.score_softcap
+        return scores
 
 
 class DFlash2Qwen3Model(DFlashQwen3Model):
@@ -540,6 +570,7 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
                 top_k=int(draft_config["selector_top_k"]),
                 params_dtype=vllm_config.model_config.dtype,
                 prefix=maybe_prefix(prefix, "candidate_selector"),
+                score_softcap=dflash2_softcaps(draft_config)[1],
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -555,13 +586,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         draft_config = self.config.dflash_config
-        softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
         # Candidates index the selector codebooks, which have the draft's
-        # vocabulary; the target's vocabulary can be larger.
+        # vocabulary; the target's vocabulary can be larger. A padded target
+        # head (Inkling 2: 201024 rows, 200058 tokens) stops at its vocabulary.
         self.candidate_logits_processor = LogitsProcessor(
             min(vllm_config.model_config.get_vocab_size(), self.config.vocab_size),
             scale=float(draft_config.get("output_multiplier", 1.0)),
-            soft_cap=softcap if softcap > 0 else None,
+            soft_cap=dflash2_softcaps(draft_config)[0],
         )
 
     def compute_candidates(
