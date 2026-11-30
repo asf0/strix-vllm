@@ -12,6 +12,21 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
 )
 
 
+def share_target_embed_norm(draft_inner: nn.Module, target_language_model) -> None:
+    """Normalize the draft's shared input embedding as the target does, for a
+    target that defines `get_dflash_input_embed_norm` (Inkling 2, whose input
+    embedding is `embed_norm(embed_tokens(ids))`)."""
+    get_norm = getattr(target_language_model, "get_dflash_input_embed_norm", None)
+    if not callable(get_norm):
+        return
+    if not hasattr(draft_inner, "set_input_embed_norm"):
+        raise ValueError(
+            f"{type(target_language_model).__name__} normalizes its input "
+            f"embedding, which the {type(draft_inner).__name__} draft cannot do"
+        )
+    draft_inner.set_input_embed_norm(*get_norm())
+
+
 def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     from vllm.compilation.backends import set_model_tag
     from vllm.model_executor.models.qwen3_dflash import (
@@ -58,6 +73,7 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     draft_inner = dflash_model.model
 
     maybe_share_target_embed(dflash_model, draft_inner, target_inner)
+    share_target_embed_norm(draft_inner, target_language_model)
 
     target_lm_head = get_target_lm_head(target_model, target_language_model)
     draft_lm_head = getattr(dflash_model, "lm_head", None)

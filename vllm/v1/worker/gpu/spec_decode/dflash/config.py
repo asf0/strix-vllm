@@ -11,6 +11,29 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, SpeculativeConfig
 
 
+def resolve_target_capture_layers(spec: "SpeculativeConfig") -> None:
+    """Let a target that defines its own feature convention map the draft's
+    `dflash_config.target_layer_ids` to the layers it captures.
+
+    By default a DFlash id `i` is the output of target layer `i`, captured
+    as `aux_hidden_state_layers` id `i + 1` (`get_eagle3_aux_layers_from_config`).
+    A target text config with `resolve_dflash_capture_layers` (Inkling 2,
+    whose ids count loop-pass layer visits and end with its final-norm
+    output) returns the capture ids itself; they become the draft's
+    `eagle_aux_hidden_state_layer_ids`, which take precedence.
+    """
+    target = spec.target_model_config
+    draft = spec.draft_model_config
+    if target is None or draft is None:
+        return
+    resolver = getattr(target.hf_text_config, "resolve_dflash_capture_layers", None)
+    if not callable(resolver):
+        return
+    dflash_config = getattr(draft.hf_config, "dflash_config", None) or {}
+    layer_ids = resolver(dflash_config.get("target_layer_ids"))
+    draft.hf_config.eagle_aux_hidden_state_layer_ids = list(layer_ids)
+
+
 class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     base_method = "dflash"
     speculator_class = (
@@ -30,6 +53,7 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
         assert cls.base_method is not None
         wrap_eagle_hf_config(spec, cls.base_method)
+        resolve_target_capture_layers(spec)
 
     @classmethod
     def supports_draft_eplb(cls, draft_model_config: "ModelConfig") -> bool:
