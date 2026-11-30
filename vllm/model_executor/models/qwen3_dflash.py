@@ -96,6 +96,15 @@ def _load_context_kv_rows(
     )
 
 
+def _rms_norm_round_once(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    """RMSNorm in fp32 times the fp32 weight, rounded once to `x.dtype`."""
+    xf = x.float()
+    xf = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
+    return (xf * weight.float()).to(x.dtype)
+
+
 def _dflash_layer_causal(config: Qwen3Config, layer_idx: int) -> bool:
     """Resolve explicit causality before falling back to legacy layer defaults."""
     is_causal = getattr(config, "is_causal", None)
@@ -622,6 +631,10 @@ class DFlashQwen3Model(nn.Module):
             requires_grad=False,
         )
         self.has_separate_mask_embedding = False
+        # RMSNorm weight and eps applied after the embedding lookup, for a target
+        # whose input embedding is normalized (set by `set_input_embed_norm`).
+        self.register_buffer("input_embed_norm_weight", None, persistent=False)
+        self.input_embed_norm_eps = 0.0
 
         self.layers = nn.ModuleList(
             [
@@ -668,7 +681,23 @@ class DFlashQwen3Model(nn.Module):
             # Replace masked slots with the dedicated mask embedding.
             is_mask = (input_ids == self.mask_token_id).unsqueeze(-1)
             embeds = torch.where(is_mask, self.mask_embedding.to(embeds.dtype), embeds)
+        if self.input_embed_norm_weight is not None:
+            embeds = _rms_norm_round_once(
+                embeds, self.input_embed_norm_weight, self.input_embed_norm_eps
+            )
         return embeds
+
+    def set_input_embed_norm(self, weight: torch.Tensor, eps: float) -> None:
+        """Normalize the shared target embedding as the target does, e.g.
+        Inkling 2's `embed_norm(embed_tokens(ids))`. `weight` (hidden,) stays
+        the target's tensor."""
+        if weight.shape != (self.config.hidden_size,):
+            raise ValueError(
+                f"input embedding norm weight {tuple(weight.shape)} does not "
+                f"match the draft hidden size {self.config.hidden_size}"
+            )
+        self.input_embed_norm_weight = weight
+        self.input_embed_norm_eps = float(eps)
 
     def _build_context_kv_buffers(
         self,
