@@ -592,6 +592,13 @@ class Inkling2ForConditionalGeneration(
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.aux_hidden_state_layers = tuple(layers)
 
+    def get_dflash_input_embed_norm(self) -> tuple[torch.Tensor, float]:
+        """The RMSNorm (weight, eps) a DFlash draft applies after the shared
+        `embed_tokens`: Inkling's input embedding is `embed_norm(embed(ids))`,
+        and its DFlash drafts are trained on that for anchor and mask tokens."""
+        norm = self.model.embed_norm
+        return norm.weight[0], norm.eps
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("image"):
