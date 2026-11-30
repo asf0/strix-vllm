@@ -1548,6 +1548,216 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         return mask
 
 
+class ConvStateWindowManager(DFlashSlidingWindowManager):
+    """A short-convolution state kept as a tiny sliding window (Inkling 2).
+
+    A causal conv of width `W` reads only the `W - 1` inputs before a step's
+    first token from the cache; taps inside the step come from the step's own
+    inputs. So, as for the DFlash drafter, an allocation backs only its tail:
+    the blocks a later step can read (the window below the accepted tokens,
+    with the drafts of every in-flight step counted in `T`, see
+    `DFlashSlidingWindowManager.Params.tail_tokens`), plus the slot at `T`.
+    Lower blocks of a long chunk stay null, so a request holds about three
+    tails however long its chunks, instead of `W - 1 + max_in_flight_tokens`
+    slots.
+
+    The conv kernels write every token's input to its slot; the backend remaps
+    the writes that land in the null block to the slot at `T`, which no step
+    reads before the step holding position `T` rewrites it. Allocations
+    therefore always back position `T` (one slot past the target tokens), and
+    the block table has room for it at `max_model_len`.
+
+    Unlike the drafter, a step reads the window just below its first token, so
+    prefix hits need the window before the hit (plain sliding window), and a
+    KV-connector load keeps the window below the loaded tokens backed.
+    """
+
+    # Slots each allocation backs past its target tokens: the target of the
+    # remapped writes (the conv kernels' writes that fall in the null block).
+    SLOTS_PAST_TARGET: ClassVar[int] = 1
+
+    def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
+        super().__init__(kv_cache_group, **kwargs)
+        params = self.manager_config.params
+        assert isinstance(params, DFlashSlidingWindowManager.Params)
+        self._window_reads = params.sliding_window - 1
+        # Steps that re-prefill retained tokens start up to this much earlier.
+        self._extra_retained_tokens = params.extra_retained_tokens
+        # Set while counting or backing a KV-connector load: the first token
+        # of the step, whose cached window must stay backed.
+        self._first_new_token: int | None = None
+
+    @classmethod
+    def max_admission_blocks(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        max_in_flight_tokens: int,
+        max_model_len: int,
+    ) -> int | None:
+        # As for the drafter, with the slot past the target tokens counted as
+        # one more lookahead slot.
+        params = config.params
+        assert isinstance(params, DFlashSlidingWindowManager.Params)
+        return super().max_admission_blocks(
+            config.replace_params(
+                num_lookahead_tokens=params.num_lookahead_tokens + cls.SLOTS_PAST_TARGET
+            ),
+            block_size,
+            max_in_flight_tokens,
+            max_model_len,
+        )
+
+    @classmethod
+    def max_num_blocks_per_req(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        dcp_sharded: bool,
+        vllm_config: "VllmConfig",
+        max_len: int,
+    ) -> int:
+        # Room for the slot at `T = max_len`.
+        return super().max_num_blocks_per_req(
+            config,
+            block_size,
+            dcp_sharded,
+            vllm_config,
+            max_len + cls.SLOTS_PAST_TARGET,
+        )
+
+    def _num_slots(self, num_tokens: int, num_tokens_main_model: int) -> int:
+        return max(num_tokens, num_tokens_main_model + self.SLOTS_PAST_TARGET)
+
+    def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
+        first_backed = (
+            num_tokens_main_model - self.tail_tokens - self._extra_retained_tokens
+        )
+        if self._first_new_token is not None:
+            first_backed = min(
+                first_backed,
+                self._first_new_token
+                - self._window_reads
+                - self._extra_retained_tokens,
+            )
+        return max(first_backed, 0) // self.block_size
+
+    def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
+        return super().get_num_blocks_to_reserve(
+            request_id, num_tokens + self.SLOTS_PAST_TARGET
+        )
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        # After a KV-connector load the step's window comes from the load, which
+        # `allocate_external_computed_blocks` keeps backed below the tail.
+        if total_computed_tokens > num_local_computed_tokens:
+            self._first_new_token = total_computed_tokens
+        try:
+            return super().get_num_blocks_to_allocate(
+                request_id,
+                self._num_slots(num_tokens, num_tokens_main_model),
+                new_computed_blocks,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+                prefill_end=prefill_end,
+            )
+        finally:
+            self._first_new_token = None
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
+    ) -> None:
+        self._first_new_token = num_local_computed_tokens + num_external_computed_tokens
+        try:
+            super().allocate_external_computed_blocks(
+                request_id,
+                num_local_computed_tokens,
+                num_external_computed_tokens,
+                record_for_zeroing=record_for_zeroing,
+                num_tokens_main_model=num_tokens_main_model,
+            )
+        finally:
+            self._first_new_token = None
+
+    def allocate_new_blocks(
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    ) -> list[KVCacheBlock]:
+        return super().allocate_new_blocks(
+            request_id,
+            self._num_slots(num_tokens, num_tokens_main_model),
+            num_tokens_main_model,
+        )
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        block_size: int,
+        manager_config: ManagerConfig,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        # The step after a hit reads the window just below it: plain sliding
+        # window, not the drafter's window before the request end.
+        return super(DFlashSlidingWindowManager, cls).find_longest_cache_hit(
+            block_hashes,
+            max_length,
+            kv_cache_group_ids,
+            block_pool,
+            block_size,
+            manager_config,
+            alignment_tokens,
+            dcp_world_size=dcp_world_size,
+            num_request_tokens=num_request_tokens,
+        )
+
+    @classmethod
+    def reachable_block_mask(
+        cls,
+        start_block: int,
+        end_block: int,
+        alignment_tokens: int | None,
+        block_size: int,
+        manager_config: ManagerConfig,
+        retention_interval: int | None = None,
+        reachable_boundaries: Sequence[int] = (),
+        dcp_world_size: int = 1,
+        final_segment_end_block: int | None = None,
+    ) -> list[bool] | None:
+        return super(DFlashSlidingWindowManager, cls).reachable_block_mask(
+            start_block,
+            end_block,
+            alignment_tokens,
+            block_size,
+            manager_config,
+            retention_interval=retention_interval,
+            reachable_boundaries=reachable_boundaries,
+            dcp_world_size=dcp_world_size,
+            final_segment_end_block=final_segment_end_block,
+        )
+
+
 class CircularBufferManager(SingleTypeKVCacheManager):
     """Claims the ring's single block per request; prefix caching disabled.
 
