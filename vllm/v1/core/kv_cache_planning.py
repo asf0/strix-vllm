@@ -301,6 +301,105 @@ def unify_kv_cache_spec_page_size(
     return new_layer_configs
 
 
+# Draft-page fitting keeps the draft block a whole number of kernel blocks
+# (vLLM's attention kernels take multiples of 16 tokens).
+_DRAFT_PAGE_BLOCK_ALIGNMENT = 16
+
+
+def _is_windowed_draft_attention(layer_config: KVCacheLayerConfig) -> bool:
+    spec = layer_config.spec
+    return (
+        layer_config.is_draft
+        and issubclass(layer_config.manager_cls, SlidingWindowManager)
+        and isinstance(spec, AttentionSpec)
+        and not isinstance(spec, MLAAttentionSpec)
+    )
+
+
+def _fit_windowed_draft_pages(
+    layer_configs: dict[str, KVCacheLayerConfig],
+) -> dict[str, KVCacheLayerConfig] | None:
+    """Shrink the pages of sliding-window draft layers that are larger than
+    every target page, so `unify_kv_cache_spec_page_size` can take them.
+
+    A target whose pages cannot grow by an arbitrary ratio (MLA next to padded
+    Mamba state pages, e.g. Raon-1-mini: a 576-wide latent and KDA states)
+    sets the common page; a GQA draft at the same block size has a page that
+    is no multiple of it (Raon-1-mini-dflash2: 2560 vs 1152 bytes a token).
+    Such a draft layer takes the largest block that divides its block size,
+    is a multiple of 16 tokens and fits the common page, padded to the page.
+    Dividing the block size keeps the scheduler block (the groups' LCM) as it
+    is. A windowed draft holds only its tail, so the padding costs a few
+    blocks per request, not a share of every token's KV.
+
+    Returns None when no draft layer needs (or admits) this.
+    """
+    target_pages = [
+        lc.spec.page_size_bytes
+        for lc in layer_configs.values()
+        if not _is_windowed_draft_attention(lc)
+    ]
+    if not target_pages:
+        return None
+    page = max(target_pages)
+    fitted = dict(layer_configs)
+    changed = False
+    for name, layer_config in layer_configs.items():
+        spec = layer_config.spec
+        if not _is_windowed_draft_attention(layer_config):
+            continue
+        if spec.page_size_bytes <= page:
+            continue
+        assert isinstance(spec, AttentionSpec)
+        unit = (
+            _DRAFT_PAGE_BLOCK_ALIGNMENT
+            if spec.block_size % _DRAFT_PAGE_BLOCK_ALIGNMENT == 0
+            else 1
+        )
+        new_spec = None
+        for block_size in range(spec.block_size - unit, 0, -unit):
+            if spec.block_size % block_size:
+                continue
+            candidate = replace(spec, block_size=block_size, page_size_padded=None)
+            if candidate.page_size_bytes > page:
+                continue
+            candidate = replace(candidate, page_size_padded=page)
+            if page % candidate.get_block_stride_alignment():
+                continue
+            new_spec = candidate
+            break
+        if new_spec is None:
+            return None
+        fitted[name] = replace(layer_config, spec=new_spec)
+        changed = True
+    return fitted if changed else None
+
+
+def _unify_with_fitted_draft_pages(
+    layer_configs: dict[str, KVCacheLayerConfig], error: NotImplementedError
+) -> dict[str, KVCacheLayerConfig]:
+    """`unify_kv_cache_spec_page_size` after `_fit_windowed_draft_pages`;
+    re-raises `error` when that does not make the pages unifiable."""
+    fitted = _fit_windowed_draft_pages(layer_configs)
+    if fitted is None:
+        raise error
+    try:
+        unified = unify_kv_cache_spec_page_size(fitted)
+    except NotImplementedError:
+        raise error from None
+    draft = next(
+        lc.spec for n, lc in fitted.items() if fitted[n] is not layer_configs[n]
+    )
+    logger.info(
+        "Sliding-window draft layers: block size %d, page padded to %d bytes "
+        "(%.1f%% used) to share the target's KV cache page.",
+        draft.block_size,
+        draft.page_size_bytes,
+        100 * draft.unpadded_page_size_bytes / draft.page_size_bytes,
+    )
+    return unified
+
+
 def _get_kv_cache_groups_uniform_page_size(
     layer_configs: dict[str, KVCacheLayerConfig],
 ) -> list[KVCacheGroup]:
@@ -1003,11 +1102,13 @@ def get_kv_cache_groups(
     # be unified, try a supported allocation-only fallback before failing.
     try:
         filtered_spec = unify_kv_cache_spec_page_size(filtered_spec)
-    except NotImplementedError:
+    except NotImplementedError as error:
         fallback_groups = _try_get_full_allocation_fallback_groups(layer_configs)
-        if fallback_groups is None:
-            raise
-        return fallback_groups
+        if fallback_groups is not None:
+            return fallback_groups
+        # No full-allocation fallback either (e.g. MLA + Mamba + a GQA
+        # sliding-window draft): fit the draft pages into the target's page.
+        filtered_spec = _unify_with_fitted_draft_pages(filtered_spec, error)
     groups = _get_kv_cache_groups_uniform_page_size(filtered_spec)
 
     # Add hidden-state layers back with page aligned to the common page.
