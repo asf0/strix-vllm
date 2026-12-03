@@ -37,6 +37,17 @@ from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 logger = init_logger(__name__)
 
 
+def dflash_aux_feature_size(vllm_config: VllmConfig) -> int:
+    """Width of one target aux hidden state the draft reads: the draft's
+    `target_hidden_size` when it sets one (Raon-1-mini taps its 4-stream mHC
+    carrier, 4 x 2560 = 10240, as its draft's fc expects), else the target's
+    hidden size."""
+    spec = vllm_config.speculative_config
+    draft = spec.draft_model_config if spec is not None else None
+    width = getattr(draft.hf_config, "target_hidden_size", None) if draft else None
+    return int(width or vllm_config.model_config.get_hidden_size())
+
+
 class DFlashSpeculator(DraftModelSpeculator):
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
 
@@ -99,7 +110,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         ):
             self._aux_staging = torch.zeros(
                 self._num_graph_context_tokens(self.max_num_reqs),
-                len(aux_layers) * vllm_config.model_config.get_hidden_size(),
+                len(aux_layers) * dflash_aux_feature_size(vllm_config),
                 dtype=self.dtype,
                 device=device,
             )
