@@ -1511,6 +1511,7 @@ class ModelConfig:
             # of preference (this is particularly important for GPTQ).
             overrides = [
                 "inkling2",
+                "raon1_mini",
                 "auto_gptq",
                 "gptq",
                 "gptq_marlin",
