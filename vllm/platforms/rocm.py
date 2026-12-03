@@ -674,6 +674,7 @@ class RocmPlatform(Platform):
         "online",
         "gpt_oss_mxfp4",
         "inkling2",
+        "raon1_mini",
     ]
 
     @classmethod
@@ -968,7 +969,8 @@ class RocmPlatform(Platform):
         mla_selector_config: "MLAPrefillSelectorConfig",
     ) -> "type[MLAPrefillBackend]":
         """On ROCm, prefer the AITER FlashAttention backend, falling back to
-        FlashAttention.
+        FlashAttention, then to the Triton kernel (RDNA builds without AITER
+        or the flash-attn package).
 
         Raises:
             ValueError: If neither backend is valid for the configuration.
@@ -983,6 +985,7 @@ class RocmPlatform(Platform):
         for backend_enum in (
             MLAPrefillBackendEnum.ROCM_AITER_FA,
             MLAPrefillBackendEnum.FLASH_ATTN,
+            MLAPrefillBackendEnum.TRITON,
         ):
             try:
                 backend_cls = backend_enum.get_class()
