@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import contextlib
 import copy
 import time
 import weakref
@@ -78,6 +79,25 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+
+def _release_warmup_memory() -> None:
+    """Free the multimodal warmup's garbage and return it to the OS.
+
+    Building HF processors with new kwargs deep-copies them, the renderer's
+    tokenizer pool included: each copy is a cached tokenizer with its whole
+    vocabulary inside a reference cycle (about 30 per gemma-4 warmup, ~0.8 GB).
+    Whether the cyclic GC frees them during the warmup depends on its timing,
+    and once freed late, glibc keeps the pages in the warmup thread's malloc
+    arena: 1.5-2.5 GB of API server memory on the multimodal checkpoints.
+    Collect on this thread, then trim every arena.
+    """
+    import ctypes
+    import gc
+
+    gc.collect()
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
@@ -359,6 +379,7 @@ class BaseRenderer(ABC, Generic[_T]):
                     finally:
                         if mm_processor_only_cache:
                             mm_processor_only_cache.clear_cache()
+                    _release_warmup_memory()
         finally:
             self._mm_warmup_done = True
 
