@@ -332,6 +332,9 @@ def _fwd_grouped_kernel_stage1(
     IS_MLA: tl.constexpr = False,
     USE_TD: tl.constexpr = False,
     SLIDING_WINDOW: tl.constexpr = 0,
+    # int8_per_token_head MLA cache: each int8 row [latent | rope] is followed
+    # by its fp32 (latent, rope) scale pair, Lk bytes in.
+    KV_SCALE_INLINE: tl.constexpr = False,
 ):
     cur_head_id = tl.program_id(0)
     cur_batch = tl.program_id(1)
@@ -437,7 +440,14 @@ def _fwd_grouped_kernel_stage1(
                 cache_modifier=".cg",
             )
 
-            if k.dtype.is_fp8():
+            if KV_SCALE_INLINE:
+                sc_ptr = (K_Buffer + kv_off_k + cur_kv_head * stride_buf_kh + Lk).to(
+                    tl.pointer_type(tl.float32)
+                )
+                sc_lat = tl.load(sc_ptr, mask=offs_n < split_kv_end, other=0.0)
+                sc_pe = tl.load(sc_ptr + 1, mask=offs_n < split_kv_end, other=0.0)
+                k = (k.to(tl.float32) * sc_lat[:, None]).to(q.dtype)
+            elif k.dtype.is_fp8():
                 k = (k.to(tl.float32) * ks).to(q.dtype)
             qk = tl.dot(q, tl.trans(k.to(q.dtype)))
             if BLOCK_DPE > 0:
@@ -448,7 +458,9 @@ def _fwd_grouped_kernel_stage1(
                     other=0.0,
                     cache_modifier=".cg",
                 )
-                if kpe.dtype.is_fp8():
+                if KV_SCALE_INLINE:
+                    kpe = (kpe.to(tl.float32) * sc_pe[:, None]).to(qpe.dtype)
+                elif kpe.dtype.is_fp8():
                     kpe = (kpe.to(tl.float32) * ks).to(qpe.dtype)
                 qk += tl.dot(qpe, tl.trans(kpe.to(qpe.dtype)))
             qk *= sm_scale
@@ -524,6 +536,7 @@ def _decode_grouped_att_m_fwd_warmup_inputs(
     kv_token_stride: int,
     num_kv_splits: tuple[int, ...],
     sliding_window: int = 0,
+    kv_scale_inline: bool = False,
 ) -> dict[str, Any]:
     # TritonMLAImpl.forward_mqa: one latent KV head whose cache row holds the
     # latent (Lv = kv_lora_rank) then the RoPE part (Lk = head_size). K and V
@@ -554,6 +567,7 @@ def _decode_grouped_att_m_fwd_warmup_inputs(
         v_scale=TritonWarmupTensor(torch.float32),
         is_mla=True,
         sliding_window=sliding_window,
+        kv_scale_inline=kv_scale_inline,
     )
 
 
@@ -591,6 +605,7 @@ def _decode_grouped_att_m_fwd(
     v_scale,
     is_mla=False,
     sliding_window=0,
+    kv_scale_inline=False,
 ) -> DispatchSpec:
     # with is_mla there is only a single c_kv in smem.
     # could increase BLOCK or num_stages.
@@ -683,6 +698,7 @@ def _decode_grouped_att_m_fwd(
         IS_MLA=is_mla,
         USE_TD=use_td,
         SLIDING_WINDOW=sliding_window,
+        KV_SCALE_INLINE=kv_scale_inline,
         **extra_kargs,
     )
 
@@ -885,6 +901,7 @@ def decode_attention_fwd_grouped(
     v_scale=None,
     is_mla=False,
     sliding_window=0,
+    kv_scale_inline=False,
 ):
     _decode_grouped_att_m_fwd(
         q,
@@ -901,6 +918,7 @@ def decode_attention_fwd_grouped(
         v_scale,
         is_mla=is_mla,
         sliding_window=sliding_window,
+        kv_scale_inline=kv_scale_inline,
     )
     _decode_softmax_reducev_fwd(
         attn_logits, q, o, lse, v_buffer, b_seq_len, num_kv_splits, sliding_window
@@ -924,10 +942,14 @@ def decode_attention_fwd(
     v_scale=None,
     is_mla=False,
     sliding_window: int | None = None,
+    kv_scale_inline: bool = False,
 ):
-    """`sliding_window` limits each row to its last `sliding_window` keys."""
+    """`sliding_window` limits each row to its last `sliding_window` keys.
+    `kv_scale_inline`: an int8_per_token_head MLA cache (`k_buffer` the int8
+    [latent | rope] part of each row, its fp32 scale pair right after)."""
     assert num_kv_splits == attn_logits.shape[2]
     sliding_window = sliding_window or 0
+    assert not kv_scale_inline or is_mla
 
     if k_scale is None:
         k_scale = torch.tensor(1.0, dtype=torch.float32, device=q.device)
@@ -938,6 +960,7 @@ def decode_attention_fwd(
 
     if kv_group_num == 1:
         # MHA
+        assert not kv_scale_inline, "inline KV scales need the grouped kernel"
         decode_attention_fwd_normal(
             q,
             k_buffer,
@@ -974,6 +997,7 @@ def decode_attention_fwd(
             v_scale,
             is_mla=is_mla,
             sliding_window=sliding_window,
+            kv_scale_inline=kv_scale_inline,
         )
 
 
