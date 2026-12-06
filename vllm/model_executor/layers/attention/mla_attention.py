@@ -1201,11 +1201,17 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_c_normed = k_c_normed[:num_actual_toks, ...]
         k_pe = k_pe[:num_actual_toks, ...]
 
-        if fp8_attention and self.kv_cache_dtype not in (
-            # Opaque per-token byte formats stay as raw uint8
-            "fp8_ds_mla",
-            "nvfp4_ds_mla",
-            "nvfp4",
+        if (
+            fp8_attention
+            and self.kv_cache_dtype
+            not in (
+                # Opaque per-token byte formats stay as raw uint8
+                "fp8_ds_mla",
+                "nvfp4_ds_mla",
+                "nvfp4",
+            )
+            # Per-token-head rows carry their scales inline: the impl reads them.
+            and not get_kv_quant_mode(self.kv_cache_dtype).is_per_token_head
         ):
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
@@ -3458,6 +3464,19 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                     seq_starts=chunk.starts,
                     kv_cache_dtype=self.kv_cache_dtype,
                     scale=k_scale,
+                )
+            elif self.kv_cache_dtype == "int8_per_token_head":
+                from vllm.v1.attention.ops import mla_int8_per_token_head
+
+                mla_int8_per_token_head.gather_and_dequant_cache(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace,
+                    block_table=chunk_block_table,
+                    cu_seq_lens=chunk.cu_seq_lens,
+                    token_to_seq=chunk.token_to_seq,
+                    num_tokens=toks,
+                    kv_lora_rank=self.kv_lora_rank,
+                    seq_starts=chunk.starts,
                 )
             elif current_platform.is_cpu():
                 assert not is_quantized_kv_cache(self.kv_cache_dtype), (
