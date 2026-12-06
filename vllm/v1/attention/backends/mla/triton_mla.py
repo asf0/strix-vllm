@@ -30,6 +30,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
     max_decode_query_len,
 )
+from vllm.v1.attention.ops import mla_int8_per_token_head as mla_int8
 from vllm.v1.attention.ops.triton_decode_attention import (
     _decode_grouped_att_m_fwd,
     _decode_softmax_reducev_fwd,
@@ -139,6 +140,9 @@ class TritonMLABackend(MLACommonBackend):
         "bfloat16",
         "fp8",
         "fp8_e4m3",
+        # int8 rows with an inline fp32 scale pair (latent, rope), see
+        # vllm/v1/attention/ops/mla_int8_per_token_head.py.
+        "int8_per_token_head",
     ]
 
     @classmethod
@@ -275,6 +279,14 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
         if is_quantized_kv_cache(self.kv_cache_dtype):
             self.supports_quant_query_input = False
 
+        # int8_per_token_head: per-token scales packed into each cache row.
+        self._kv_scale_inline = self.kv_cache_dtype == "int8_per_token_head"
+        if self._kv_scale_inline and self.dcp_world_size > 1:
+            raise NotImplementedError(
+                "int8_per_token_head Triton MLA does not support decode context "
+                "parallelism"
+            )
+
         self._sm_count = current_platform.num_compute_units()
         self._vllm_config = get_current_vllm_config()
 
@@ -307,7 +319,11 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
         up to max_model_len (clamped to the sliding window), and the query
         keeps the model dtype.
         """
-        if is_quantized_kv_cache(kv_cache_dtype) and kv_cache_dtype not in (
+        kv_scale_inline = kv_cache_dtype == "int8_per_token_head"
+        if kv_scale_inline:
+            # The kernel reads the int8 [latent | rope] part of each row.
+            kv_cache = kv_cache[..., : kv_cache.shape[-1] - mla_int8.SCALE_BYTES]
+        elif is_quantized_kv_cache(kv_cache_dtype) and kv_cache_dtype not in (
             "fp8_ds_mla",
             "nvfp4_ds_mla",
         ):
@@ -336,6 +352,7 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             kv_token_stride=kv_cache.stride(1),
             num_kv_splits=num_kv_splits,
             sliding_window=sliding_window,
+            kv_scale_inline=kv_scale_inline,
         )
         _decode_softmax_reducev_fwd.register_warmup(
             dtype=dtype,
@@ -343,6 +360,32 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             kv_lora_rank=self.kv_lora_rank,
             num_kv_splits=num_kv_splits,
             sliding_window=sliding_window,
+        )
+
+    def do_kv_cache_update(
+        self,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        kv_cache_dtype: str,
+        k_scale: torch.Tensor,
+        skip_scale: bool = False,
+    ) -> None:
+        if kv_cache_dtype != "int8_per_token_head":
+            return super().do_kv_cache_update(
+                kv_c_normed,
+                k_pe,
+                kv_cache,
+                slot_mapping,
+                kv_cache_dtype,
+                k_scale,
+                skip_scale,
+            )
+        if kv_cache.numel() == 0:
+            return
+        mla_int8.concat_and_cache_mla(
+            kv_c_normed, k_pe, kv_cache, slot_mapping.flatten()
         )
 
     def forward_mqa(
@@ -393,6 +436,12 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
                 logits_shape, dtype=torch.float32, device=q.device
             )
 
+        if self._kv_scale_inline:
+            # The int8 [latent | rope] part; the kernel finds each row's scale
+            # pair right after it.
+            kv_c_and_k_pe_cache = kv_c_and_k_pe_cache[
+                ..., : kv_c_and_k_pe_cache.shape[-1] - mla_int8.SCALE_BYTES
+            ]
         # Add a head dim of 1
         kv_c_and_k_pe_cache = kv_c_and_k_pe_cache.unsqueeze(2)
         kv_c_cache = kv_c_and_k_pe_cache[..., : self.kv_lora_rank]
@@ -446,6 +495,7 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             v_scale=layer._k_scale,
             is_mla=True,
             sliding_window=self.decode_sliding_window,
+            kv_scale_inline=self._kv_scale_inline,
         )
 
         return o, lse
