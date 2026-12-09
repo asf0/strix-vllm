@@ -414,6 +414,10 @@ def _has_module(module_name: str) -> bool:
             return False
         importlib.import_module(module_name)
     except (ImportError, OSError) as e:
+        missing = e.name if isinstance(e, ModuleNotFoundError) else None
+        if missing and f"{module_name}.".startswith(f"{missing}."):
+            # The module or its parent package is not installed.
+            return False
         logger.warning(
             "Optional module %s is installed but failed to import: %s", module_name, e
         )
