@@ -336,7 +336,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         input_ids: torch.Tensor,
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
-    ) -> torch.Tensor:
+        output: torch.Tensor,
+    ) -> None:
         """Hash n-gram ids and gather disk-offloaded PLE rows on the host."""
         ngram_ids = ple_ngram_ids(
             input_ids=input_ids,
@@ -348,7 +349,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             eos_token_id=self.eos_token_id,
             heads_per_ngram=self.heads_per_ngram,
         )
-        return self.ngram_embedding(ngram_ids).flatten(-2)
+        output.copy_(self.ngram_embedding(ngram_ids).flatten(-2))
 
     def forward(
         self,
@@ -360,7 +361,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         input_ids = input_ids.reshape(-1)
         embedding = self.ngram_embedding
         if isinstance(embedding, Qwen4ExpPLEDiskEmbedding):
-            output = self._disk_lookup(input_ids, query_start_loc, ngram_context)
+            output = input_ids.new_empty(
+                (input_ids.shape[0], self.embedding_dim),
+                dtype=embedding.embedding_method.lookup_dtype(embedding),
+            )
+            self._disk_lookup(input_ids, query_start_loc, ngram_context, output)
         else:
             ngram_ids = ple_ngram_ids(
                 input_ids=input_ids,
