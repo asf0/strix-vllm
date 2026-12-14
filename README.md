@@ -23,7 +23,8 @@ For events, please visit [vllm.ai/events](https://vllm.ai/events) to join us.
 
 This branch is upstream vLLM `main` plus a small set of commits for running Qwen3.8,
 Flint, LFM2.5 and Inkling 2 models on a 128 GB Strix Halo APU. The gfx1151 kernels
-themselves live out of tree in [libstrix](https://github.com/asf0/libstrix), a vLLM
+themselves live out of tree in [libstrix](https://github.com/asf0/libstrix)
+([docs & benchmarks](https://asf0.dev/libstrix/)), a vLLM
 plugin. This branch carries only the changes that a plugin can't make:
 
 - **Hybrid KV pages.** When a speculative drafter's per-token KV page is not a near
