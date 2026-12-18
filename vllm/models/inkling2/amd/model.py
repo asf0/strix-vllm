@@ -192,7 +192,7 @@ class Inkling2DecoderLayer(nn.Module):
             inputs[1],
             inputs[2],
             None if self.is_local else tau,
-            pass_idx,
+            pass_idx=pass_idx,
         )
 
 
