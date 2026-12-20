@@ -431,10 +431,13 @@ def _remap_mistral5_args(config: dict[str, Any]) -> dict[str, Any]:
     # Checkpoints quantize the routed experts, and optionally the other linears.
     quantization = config.pop("quantization", None)
     if (config.get("converted") or {}).get("PackMxfp4RoutedExperts"):
-        config["quantization_config"] = {
+        qcfg: dict[str, Any] = {
             "quant_method": "mistral5",
             "mxfp8_linears": bool(quantization),
         }
+        if isinstance(quantization, dict) and quantization.get("mxfp4_dense_modules"):
+            qcfg["mxfp4_dense_modules"] = list(quantization["mxfp4_dense_modules"])
+        config["quantization_config"] = qcfg
     elif quantization:
         raise ValueError(
             "Quantized Mistral5 checkpoints need packed MXFP4 routed experts."

@@ -2132,6 +2132,11 @@ class Mistral5ForCausalLMConfig(VerifyAndUpdateConfig):
             mm_config.mm_encoder_attn_backend = AttentionBackendEnum.TORCH_SDPA
             logger.info_once("Mistral5: using TORCH_SDPA for ViT on Blackwell.")
 
+        if current_platform.is_rocm():
+            from vllm.models.mistral.mistral5 import configure_checkpoint
+
+            configure_checkpoint(vllm_config)
+
 
 class Qwen3VLNemotronEmbedModelConfig(VerifyAndUpdateConfig):
     """Force bidirectional attention for NVIDIA Nemotron Colembed VL models.

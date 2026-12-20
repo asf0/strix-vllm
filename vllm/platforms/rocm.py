@@ -680,6 +680,7 @@ class RocmPlatform(Platform):
         "gpt_oss_mxfp4",
         "inkling2",
         "raon1_mini",
+        "mistral5",
     ]
 
     @classmethod
