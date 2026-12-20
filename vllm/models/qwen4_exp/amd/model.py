@@ -769,7 +769,6 @@ class Qwen4ExpForCausalLM(
     SupportsLoRA,
     SupportsMRoPE,
     SupportsPP,
-    SupportsEagle3,
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpDiskPLEWeights,
     IsHybrid,
