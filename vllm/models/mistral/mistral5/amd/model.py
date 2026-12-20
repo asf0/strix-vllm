@@ -52,7 +52,7 @@ from vllm.model_executor.models.utils import (
 from vllm.models.mistral.common.layer_pattern import (
     Mistral5LayerSpec,
     blocks_of_sublayers,
-    get_ml5_layer_specs,
+    get_mistral5_layer_specs,
 )
 from vllm.models.mistral.mistral5.amd.gdp import MistralGDPAttention
 from vllm.models.mistral.mistral5.amd.indexer import (
@@ -371,7 +371,7 @@ class Mistral5Model(nn.Module):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
         self.config = config
-        self.layer_specs = get_ml5_layer_specs(config)
+        self.layer_specs = get_mistral5_layer_specs(config)
         self.num_residual_streams = config.num_residual_streams
         self.residual_in_fp32 = bool(getattr(config, "residual_in_fp32", False))
 
