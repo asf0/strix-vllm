@@ -1968,7 +1968,89 @@ class MuseGlimmerForCausalLM(
             logits = cap * torch.tanh(logits / cap)
         return logits
 
+    @staticmethod
+    def _dequant_fractional_q4_vision(
+        weights: Iterable[tuple[str, torch.Tensor]],
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        """Dequantize MuseGlimmer 1.5 INT4 PTQ vision tower weights to BF16.
+
+        - int4_affine (gs=32): weight_packed (U8), weight_scale (F16),
+          weight_min (F16) -> (q * scale + min).to(bf16)
+        - int8_symmetric (gs=32): weight (I8), weight_scale (F16)
+          -> (weight * scale).to(bf16)
+        """
+        i4_buf: dict[str, dict[str, torch.Tensor]] = {}
+        i8_buf: dict[str, dict[str, torch.Tensor]] = {}
+        i4_suffixes = (".weight_packed", ".weight_scale", ".weight_min")
+        i8_suffixes = (".weight", ".weight_scale")
+        for name, tensor in weights:
+            is_vision = (
+                "vision_tower.layers." in name or "vision_encoder.layers." in name
+            )
+            if not is_vision:
+                yield name, tensor
+                continue
+            if name.endswith(i4_suffixes) and (
+                name.endswith(".weight_min")
+                or tensor.dtype == torch.uint8
+                or name.rsplit(".", 1)[0] in i4_buf
+            ):
+                mod, key = name.rsplit(".", 1)
+                if mod in i8_buf:
+                    i4_buf.setdefault(mod, {}).update(i8_buf.pop(mod))
+                entry = i4_buf.setdefault(mod, {})
+                entry[key] = tensor
+                if len(entry) == 3 and "weight_min" in entry:
+                    packed = entry["weight_packed"]
+                    scale = entry["weight_scale"]
+                    wmin = entry["weight_min"]
+                    n, half_k = packed.shape
+                    k = half_k * 2
+                    q_even = packed & 0x0F
+                    q_odd = packed >> 4
+                    q = torch.stack([q_even, q_odd], dim=-1).reshape(n, k)
+                    w = (
+                        q.float().view(n, k // 32, 32)
+                        * scale.float()[..., None]
+                        + wmin.float()[..., None]
+                    ).view(n, k).to(torch.bfloat16)
+                    del i4_buf[mod]
+                    yield f"{mod}.weight", w
+                continue
+            if name.endswith(i8_suffixes) and (
+                tensor.dtype == torch.int8
+                or name.rsplit(".", 1)[0] in i8_buf
+            ):
+                mod, key = name.rsplit(".", 1)
+                entry = i8_buf.setdefault(mod, {})
+                entry[key] = tensor
+                if len(entry) == 2 and "weight" in entry and "weight_scale" in entry:
+                    wq = entry["weight"]
+                    scale = entry["weight_scale"]
+                    n, k = wq.shape
+                    w = (
+                        wq.float().view(n, k // 32, 32) * scale.float()[..., None]
+                    ).view(n, k).to(torch.bfloat16)
+                    del i8_buf[mod]
+                    yield f"{mod}.weight", w
+                continue
+            if name.endswith(".weight_scale") and tensor.dtype == torch.float16:
+                mod = name.rsplit(".", 1)[0]
+                i8_buf.setdefault(mod, {})["weight_scale"] = tensor
+                continue
+            yield name, tensor
+        if i4_buf or i8_buf:
+            leftover = sorted(list(i4_buf.keys()) + list(i8_buf.keys()))
+            raise ValueError(
+                f"Incomplete fractional_q4 vision weight groups: {leftover[:5]}"
+            )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if (
+            self.quant_config is not None
+            and self.quant_config.get_name() == "fractional_q4"
+        ):
+            weights = self._dequant_fractional_q4_vision(weights)
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
