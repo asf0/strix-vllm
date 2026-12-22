@@ -223,12 +223,8 @@ class Mistral5MTPModel(nn.Module):
         self.layer_offset = layer_offset
         hidden_size = config.hidden_size
 
-        # Placeholder replaced by `load_eagle_model` with the target's embeddings.
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            hidden_size,
-            prefix=maybe_prefix(prefix, "embed_tokens"),
-        )
+        # Installed from the target by `load_eagle_model`.
+        self.embed_tokens: VocabParallelEmbedding | None = None
 
         norm_strategy = getattr(config, "mtp_norm_strategy", "eagle")
         self.norm_e: RMSNorm | None = None
@@ -275,6 +271,9 @@ class Mistral5MTPModel(nn.Module):
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        assert self.embed_tokens is not None, (
+            "embed_tokens must be shared from the target model before inference"
+        )
         return self.embed_tokens(input_ids)
 
     def forward(
@@ -359,13 +358,8 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
             vllm_config.model_config = target_model_config
             vllm_config.quant_config = target_quant_config
 
-        # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
-        self.lm_head = ParallelLMHead(
-            draft_hf_config.vocab_size,
-            draft_hf_config.hidden_size,
-            quant_config=None,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        # Installed from the target by `load_eagle_model`.
+        self.lm_head: ParallelLMHead | None = None
         self.logits_processor = LogitsProcessor(
             draft_hf_config.vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
@@ -404,10 +398,16 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         return self.model(hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        assert self.lm_head is not None, (
+            "lm_head must be shared from the target model before inference"
+        )
         return self.logits_processor(self.lm_head, hidden_states)
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
         return name.startswith("mtp_")
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return not self.is_checkpoint_tensor_used(name)
 
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
