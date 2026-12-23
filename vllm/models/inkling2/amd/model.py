@@ -359,9 +359,7 @@ class Inkling2ForConditionalGeneration(
         quant_config = vllm_config.quant_config
         assert quant_config is None or isinstance(quant_config, Inkling2QuantConfig)
         assert vllm_config.parallel_config.pipeline_parallel_size == 1
-        from vllm.platforms.rocm import on_gfx1151
-
-        if not (is_supported_rocm_arch() or on_gfx1151()):
+        if not is_supported_rocm_arch():
             raise ValueError(
                 "Inkling2 on ROCm requires gfx942 (CDNA3, MI300 series), "
                 "gfx950 (CDNA4, MI350 series), RDNA4 (gfx1200, gfx1201) or "

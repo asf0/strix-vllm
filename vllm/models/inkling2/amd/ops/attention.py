@@ -451,9 +451,12 @@ def _launch(
     split = out is None or lse is None
     # Only draft launches store no LSE, so only they may pass `out` for it.
     assert split or draft or lse is not out
-    # gfx1151: split-KV decode tuning (its prefill runs in the libstrix plugin).
-    rdna_decode = split and on_gfx1x()
-    block_n = _RDNA_DECODE_BLOCK_N if rdna_decode else _BLOCK_N
+    # gfx1151: 16-key tiles everywhere (64-key tiles trigger an LLVM register
+    # allocator bug that corrupts page-table addresses, llvm/llvm-project#225054);
+    # split-KV decode also uses 2 warps (prefill normally runs in libstrix).
+    rdna = on_gfx1x()
+    rdna_decode = split and rdna
+    block_n = _RDNA_DECODE_BLOCK_N if rdna else _BLOCK_N
     if split:
         assert max_seqlen_q <= block_q and num_splits > 0
         out = q.new_empty((num_splits * num_tokens, *q.shape[1:]), dtype=torch.float32)
